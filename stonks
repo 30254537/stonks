@@ -1,0 +1,3522 @@
+import csv
+import sys
+import json
+import math
+import requests
+import os
+import time
+import threading
+import numpy as np
+import pandas as pd
+from datetime import datetime, timedelta
+from binance.client import Client
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score
+from sklearn.ensemble import IsolationForest
+import joblib
+from pandas import DataFrame
+import random
+from PyQt5.QtCore import Qt, pyqtSignal, QObject, QUrl, QRect, QThread, QTimer
+from PyQt5.QtGui import QFont, QColor, QPalette, QDesktopServices, QPainter, QBrush
+from PyQt5.QtWidgets import (
+    QMessageBox, QApplication, QWidget, QLabel, QPushButton, QLineEdit, QComboBox,
+    QVBoxLayout, QHBoxLayout, QTextBrowser, QCheckBox, QFrame, QSpinBox,
+    QGroupBox, QGridLayout, QProgressBar, QSizeGrip, QRadioButton, QButtonGroup,
+    QTabWidget, QStackedWidget, QToolTip, QSizePolicy
+)
+
+print(">>> STONKS AI-Upgrade Forced Build Loaded")
+
+# === API 请求速率限制 ===
+class RateLimiter:
+    def __init__(self, max_requests_per_minute=1200):
+        self.max_requests = max_requests_per_minute
+        self.interval = 60.0 / max_requests_per_minute
+        self.last_request_time = 0
+        self.lock = threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            current_time = time.time()
+            elapsed = current_time - self.last_request_time
+            if elapsed < self.interval:
+                time.sleep(self.interval - elapsed)
+            self.last_request_time = time.time()
+
+# 全局速率限制器
+rate_limiter = RateLimiter(max_requests_per_minute=1000)
+
+# === 多源价格获取（增强鲁棒性开关控制）===
+def get_mark_price_multi(symbol, max_retries=5):
+    """从多个来源获取价格，提高可靠性"""
+    sources = [
+        lambda: client.futures_mark_price(symbol=symbol),
+        lambda: client.futures_ticker(symbol=symbol),
+        lambda: requests.get(f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}", timeout=5).json()
+    ]
+
+    prices = []
+    for source in sources:
+        for i in range(max_retries):
+            try:
+                rate_limiter.wait()  # 添加速率限制
+                data = source()
+                if 'markPrice' in data:
+                    prices.append(float(data['markPrice']))
+                elif 'lastPrice' in data:
+                    prices.append(float(data['lastPrice']
+))
+                elif 'price' in data:
+                    prices.append(float(data['price']))
+                break
+            except Exception as e:
+                time.sleep(0.05)
+
+    if not prices:
+        return None
+    return sum(prices) / len(prices)
+
+# === AI检测功能实现 ===
+class AIDetection:
+    @staticmethod
+    def get_market_sentiment():
+        """Reddit市场情绪分析"""
+        try:
+            auth = requests.auth.HTTPBasicAuth(
+                cfg.get('reddit_client_id', ''),
+                cfg.get('reddit_client_secret', '')
+            )
+            headers = {'User-Agent': 'STONKS-AI/1.0'}
+            res = requests.get(
+                'https://www.reddit.com/r/cryptocurrency/top.json?limit=10',
+                auth=auth, headers=headers, timeout=10
+            )
+            posts = res.json()['data']['children']
+            positive = sum(1 for p in posts if 'bull' in p['data']['title'].lower())
+            return positive / len(posts) * 100  # 积极情绪百分比
+        except Exception as e:
+            print(f"Reddit情绪分析失败: {e}")
+            return 50  # 默认中性
+
+    @staticmethod
+    def get_whale_alert():
+        """巨鲸大额转账监控"""
+        try:
+            api_key = cfg.get('whale_alert_api_key', '')
+            if not api_key:
+                return []
+
+            url = f"https://api.whale-alert.io/v1/transactions?api_key={api_key}&min_value=1000000"
+            res = requests.get(url, timeout=10)
+            data = res.json()
+            return [
+                f"{tx['symbol']} {tx['amount']} 从 {tx['from']['owner']} 到 {tx['to']['owner']}"
+                for tx in data.get('transactions', [])[:3]
+            ]
+        except Exception as e:
+            print(f"巨鲸监控失败: {e}")
+            return ["监控数据获取失败"]
+
+    @staticmethod
+    def get_crypto_news():
+        """加密货币新闻分析"""
+        try:
+            api_key = cfg.get('cryptopanic_api_key', '')  # 使用CryptoPanic API密钥
+            if not api_key:
+                return []
+
+            url = f"https://cryptopanic.com/api/v1/posts/?auth_token={api_key}&public=true"
+            res = requests.get(url, timeout=10)
+            data = res.json()
+            return [
+                f"{news['title']} (情绪: {news.get('sentiment', '中性')})"
+                for news in data.get('results', [])[:3]
+            ]
+        except Exception as e:
+            print(f"新闻获取失败: {e}")
+            return ["新闻数据获取失败"]
+
+    @staticmethod
+    def detect_anomaly(prices):
+        """价格异常检测"""
+        try:
+            prices = np.array(prices).reshape(-1, 1)
+            clf = IsolationForest(contamination=0.05, random_state=42)
+            clf.fit(prices)
+            return clf.predict(prices)[-1] == -1  # 返回最近点是否异常
+        except Exception as e:
+            print(f"异常检测失败: {e}")
+            return False
+
+
+# === AI ROI 智能动态调整示意函数 ===
+def smart_adjust_roi(base_roi, symbol, is_bullish=True):
+    # 用简单趋势判断代替 AI（可替换为ML模型）
+    try:
+        klines = client.futures_klines(symbol=symbol, interval="1h", limit=6)
+        closes = [float(k[4]) for k in klines]
+        trend = closes[-1] - closes[0]
+        if trend > 0 and is_bullish:
+            return min(base_roi * 1.5, base_roi + 5)
+        elif trend < 0 and not is_bullish:
+            return min(base_roi * 1.5, base_roi + 5)
+        return base_roi
+    except:
+        return base_roi
+
+
+def retry_api(retries=5, delay=0.1):
+    def wrapper(func):
+        def inner(*args, **kwargs):
+            for _ in range(retries):
+                try:
+                    return func(*args, **kwargs)
+                except:
+                    time.sleep(delay)
+            return None
+
+        return inner
+
+    return wrapper
+
+
+# === 显示最大亏损提示 ===
+def show_risk_alert(gui_ref, qty, entry_price, lev):
+    try:
+        margin = qty * entry_price / max(1, lev)
+        max_loss = margin * 0.99
+        loss_pct = (max_loss / (qty * entry_price)) * 100
+        QMessageBox.warning(gui_ref, "⚠️ 风险提示", """本次最大可能亏损约为 {:.2f} USDT
+占仓位资金 {:.2f}%
+请确认是否继续操作。""".format(max_loss, loss_pct))
+    except:
+        pass
+
+
+class ResizableWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+
+        self.total_trades = 0
+        self.wins = 0
+        self.pnl_sum = 0.0
+        self.last_trade_time = "--"
+
+        self.setMouseTracking(True)
+        self._resizing = False
+        self._resize_dir = None
+        self._margin = 6
+        self.setMinimumSize(200, 150)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._resizing = True
+            self._resize_dir = self._get_resize_dir(event.pos())
+            self._drag_pos = event.globalPos()
+            self._start_geom = self.geometry()
+
+    def mouseReleaseEvent(self, event):
+        self._resizing = False
+        self._resize_dir = None
+
+    def mouseMoveEvent(self, event):
+        if self._resizing and self._resize_dir:
+            self._resize(event.globalPos())
+        else:
+            self._update_cursor(event.pos())
+
+    def _get_resize_dir(self, pos):
+        rect = self.rect()
+        margin = self._margin
+        left = pos.x() < margin
+        right = pos.x() > rect.width() - margin
+        top = pos.y() < margin
+        bottom = pos.y() > rect.height() - margin
+        return (left, right, top, bottom)
+
+    def _resize(self, global_pos):
+        dx = global_pos.x() - self._drag_pos.x()
+        dy = global_pos.y() - self._drag_pos.y()
+        geom = self._start_geom
+        l, r, t, b = self._resize_dir
+        new_rect = QRect(geom)
+        if l:
+            new_rect.setLeft(geom.left() + dx)
+        if r:
+            new_rect.setRight(geom.right() + dx)
+        if t:
+            new_rect.setTop(geom.top() + dy)
+        if b:
+            new_rect.setBottom(geom.bottom() + dy)
+        self.setGeometry(new_rect)
+
+    def _update_cursor(self, pos):
+        l, r, t, b = self._get_resize_dir(pos)
+        if (l and t) or (r and b):
+            self.setCursor(Qt.SizeFDiagCursor)
+        elif (r and t) or (l and b):
+            self.setCursor(Qt.SizeBDiagCursor)
+        elif l or r:
+            self.setCursor(Qt.SizeHorCursor)
+        elif t or b:
+            self.setCursor(Qt.SizeVerCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+
+
+# ==== 读取API配置 ====
+try:
+    with open('config.json', 'r', encoding='utf-8') as f:
+        cfg = json.load(f)
+    api_key = cfg['api_key']
+    api_secret = cfg['api_secret']
+    tg_token = cfg.get('telegram_token', '')
+    tg_chat_id = cfg.get('telegram_chat_id', '')
+    # 添加CryptoPanic API密钥
+    cryptopanic_api_key = cfg.get('cryptopanic_api_key', '')
+except FileNotFoundError:
+    print("配置文件 config.json 未找到，请创建包含 api_key 和 api_secret 的 JSON 文件。")
+    api_key = input("请输入 API Key: ")
+    api_secret = input("请输入 API Secret: ")
+    tg_token = input("请输入 Telegram Token (可选): ")
+    tg_chat_id = input("请输入 Telegram Chat ID (可选): ")
+    cryptopanic_api_key = input("请输入 CryptoPanic API Key (可选): ")
+except json.JSONDecodeError as e:
+    print(f"配置文件格式错误: {e}")
+    sys.exit(1)
+except Exception as e:
+    print(f"配置文件读取失败: {e}")
+    sys.exit(1)
+
+# 创建 Binance 客户端
+client = Client(api_key, api_secret, requests_params={"timeout": 20})
+
+
+def get_usdt_symbols():
+    """获取所有USDT永续合约交易对（带重试机制）"""
+    retries = 3
+    for attempt in range(retries):
+        try:
+            rate_limiter.wait()
+            info = client.futures_exchange_info()
+            return [s['symbol'] for s in info['symbols']
+                    if s['contractType'] == 'PERPETUAL' and s['quoteAsset'] == 'USDT']
+        except Exception as e:
+            print(f"获取交易对失败({attempt+1}/{retries}): {e}")
+            time.sleep(2)
+    return []
+
+
+
+def get_lot_info(symbol):
+    """获取交易对的最小数量和步进单位"""
+    try:
+        rate_limiter.wait()
+        info = client.futures_exchange_info()
+        for s in info['symbols']:
+            if s['symbol'] == symbol:
+                for f in s['filters']:
+                    if f['filterType'] == 'LOT_SIZE':
+                        return float(f['minQty']), float(f['stepSize'])
+        return 0.0, 0.0
+    except Exception as e:
+        print(f"获取合约信息失败: {symbol} {e}")
+        return 0.0, 0.0
+
+
+def format_quantity(symbol, qty):
+    """格式化交易数量"""
+    try:
+        min_qty, step = get_lot_info(symbol)
+        if min_qty == 0 or step == 0:
+            return str(qty)
+        precision = int(round(-math.log(step, 10)))
+        qty = max(min_qty, math.floor(qty / step) * step)
+        return f"{qty:.{precision}f}"
+    except Exception:
+        return str(qty)
+
+
+def send_telegram_message(text):
+    """发送 Telegram 消息"""
+    if not tg_token or not tg_chat_id:
+        return
+    url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+    data = {
+        "chat_id": tg_chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": False
+    }
+    try:
+        response = requests.post(url, data=data, timeout=10)
+        if response.status_code != 200:
+            print(f"Telegram 发送失败: {response.text}")
+    except Exception as e:
+        print(f"发送 Telegram 失败: {e}")
+
+
+def kline_interval_to_seconds(interval):
+    """将 K 线周期转换为秒数"""
+    if interval.endswith("m"):
+        return int(interval[:-1]) * 60
+    elif interval.endswith("h"):
+        return int(interval[:-1]) * 3600
+    elif interval.endswith("d"):
+        return int(interval[:-1]) * 86400
+    return 60
+
+
+def get_recent_kline(symbol, interval, limit):
+    """获取最近的 K 线数据"""
+    try:
+        rate_limiter.wait()
+        return client.futures_klines(symbol=symbol, interval=interval, limit=min(1000, limit))
+    except requests.exceptions.ReadTimeout:
+        return []
+    except Exception as e:
+        print(f"获取 K 线数据失败: {symbol} {e}")
+        return []
+
+
+def kline_is_yang(k):
+    """判断 K 线是否为阳线"""
+    try:
+        return float(k[4]) > float(k[1])
+    except:
+        return False
+
+
+def kline_is_yin(k):
+    """判断 K 线是否为阴线"""
+    try:
+        return float(k[4]) < float(k[1])
+    except:
+        return False
+
+
+def is_continuous_green(klines, limit, allow_mixed=False, max_mixed=0):
+    """检测连续阳线"""
+    if len(klines) < limit:
+        return False, 0
+    green_count = 0
+    mixed_count = 0
+    for i in range(1, limit + 1):
+        k = klines[-i]
+        if kline_is_yang(k):
+            green_count += 1
+        elif allow_mixed and mixed_count < max_mixed:
+            mixed_count += 1
+        else:
+            break
+    return green_count >= limit - max_mixed, green_count
+
+
+def is_continuous_red(klines, limit, allow_mixed=False, max_mixed=0):
+    """检测连续阴线"""
+    if len(klines) < limit:
+        return False, 0
+    red_count = 0
+    mixed_count = 0
+    for i in range(1, limit + 1):
+        k = klines[-i]
+        if kline_is_yin(k):
+            red_count += 1
+        elif allow_mixed and mixed_count < max_mixed:
+            mixed_count += 1
+        else:
+            break
+    return red_count >= limit - max_mixed, red_count
+
+
+def validate_conditions(klines, required_count, allow_mixed, max_mixed, is_green=True):
+    """严格验证连续K线条件"""
+    valid_count = 0
+    mixed_count = 0
+
+    for i in range(1, required_count + 1):
+        k = klines[-i]
+        if (is_green and kline_is_yang(k)) or (not is_green and kline_is_yin(k)):
+            valid_count += 1
+        elif allow_mixed and mixed_count < max_mixed:
+            mixed_count += 1
+        else:
+            return False, valid_count
+
+    return valid_count >= required_count - max_mixed, valid_count
+
+
+def calculate_average_increase(klines, count, is_green=True):
+    """计算平均涨幅或跌幅"""
+    increases = []
+    for i in range(1, count + 1):
+        try:
+            k = klines[-i]
+            open_price = float(k[1])
+            close_price = float(k[4])
+            increase = (close_price - open_price) / open_price * 100 if is_green else \
+                (open_price - close_price) / open_price * 100
+            increases.append(increase)
+        except:
+            continue
+    return sum(increases) / len(increases) if increases else 0
+
+
+def open_short(symbol, qty, lev, logger=None, green_count=0, avg_increase=0.0, strategy=""):
+    """开空单"""
+    try:
+        rate_limiter.wait()
+        client.futures_change_leverage(symbol=symbol, leverage=int(lev))
+        qty_str = format_quantity(symbol, qty)
+        entry_price = get_mark_price_multi(symbol)
+        if entry_price is None:
+            raise Exception("无法获取有效价格")
+
+        notional = entry_price * float(qty_str)
+        if notional < 5:
+            err = (
+                f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 下单失败: {symbol} "
+                f"订单名义价值 {notional:.2f} USDT 小于最低要求 5 USDT</span>"
+            )
+            if logger:
+                logger.log_signal.log_signal.emit(err)
+            print(err)
+            return None, 0, 0
+        order = client.futures_create_order(
+            symbol=symbol,
+            side='SELL',
+            type='MARKET',
+            quantity=qty_str,
+            workingType='MARK_PRICE'
+        )
+        tg_text = (
+            f"✅ <a href='https://www.binance.com/en/futures/{symbol}'>{symbol}</a> 开仓通知\n"
+            f"方向: 空\n数量: {qty_str}\n开仓价: {entry_price:.4f}\n杠杆: {lev}倍\n"
+            f"连续阳线: {green_count}根 | 平均涨幅: {avg_increase:.2f}%"
+        )
+        if strategy:
+            tg_text += f"\n策略: {strategy}"
+
+        if logger:
+            logger.log_signal.log_signal.emit(
+                f"<span style='color:#FFFFFF'>✅ {datetime.now().strftime('%H:%M:%S')} {symbol} 开仓通知 "
+                f"方向: 空 数量: {qty_str} | 开仓价: {entry_price:.4f} | 杠杆: {lev}倍 "
+                f"| 连续阳线: {green_count}根 | 平均涨幅: {avg_increase:.2f}%</span>"
+            )
+        send_telegram_message(tg_text)
+        return order, float(qty_str), entry_price
+    except Exception as e:
+        err = (
+            f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 下单失败: {symbol} {e} "
+            f"(价格: {entry_price if 'entry_price' in locals() else '未知'} | 数量: {qty_str if 'qty_str' in locals() else qty})</span>"
+        )
+        if logger:
+            logger.log_signal.log_signal.emit(err)
+        print(err)
+        return None, 0, 0
+
+
+def open_long(symbol, qty, lev, logger=None, red_count=0, avg_decline=0.0, strategy=""):
+    """开多单"""
+    try:
+        rate_limiter.wait()
+        client.futures_change_leverage(symbol=symbol, leverage=int(lev))
+        qty_str = format_quantity(symbol, qty)
+        entry_price = get_mark_price_multi(symbol)
+        if entry_price is None:
+            raise Exception("无法获取有效价格")
+
+        notional = entry_price * float(qty_str)
+        if notional < 5:
+            err = (
+                f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 下单失败: {symbol} "
+                f"订单名义价值 {notional:.2f} USDT 小于最低要求 5 USDT</span>"
+            )
+            if logger:
+                logger.log_signal.log_signal.emit(err)
+            print(err)
+            return None, 0, 0
+        order = client.futures_create_order(
+            symbol=symbol,
+            side='BUY',
+            type='MARKET',
+            quantity=qty_str,
+            workingType='MARK_PRICE'
+        )
+        tg_text = (
+            f"✅ <a href='https://www.binance.com/en/futures/{symbol}'>{symbol}</a> 开仓通知\n"
+            f"方向: 多\n数量: {qty_str}\n开仓价: {entry_price:.4f}\n杠杆: {lev}倍\n"
+            f"连续阴线: {red_count}根 | 平均下跌: {avg_decline:.2f}%"
+        )
+        if strategy:
+            tg_text += f"\n策略: {strategy}"
+
+        if logger:
+            logger.log_signal.log_signal.emit(
+                f"<span style='color:#FFFFFF'>✔ {datetime.now().strftime('%H:%M:%S')} {symbol} 开仓通知 "
+                f"方向: 多 数量: {qty_str} | 开仓价: {entry_price:.4f} | 杠杆: {lev}倍 | "
+                f"连续阴线: {red_count}根 | 平均下跌: {avg_decline:.2f}%</span>"
+            )
+        send_telegram_message(tg_text)
+        return order, float(qty_str), entry_price
+    except Exception as e:
+        err = (
+            f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 下单失败: {symbol} {e} "
+            f"(价格: {entry_price if 'entry_price' in locals() else '未知'} | 数量: {qty_str if 'qty_str' in locals() else qty})</span>"
+        )
+        if logger:
+            logger.log_signal.log_signal.emit(err)
+        print(err)
+        return None, 0, 0
+
+
+def close_short(symbol, qty, entry_price, reason="", condition="", logger=None, strategy=""):
+    """平空单"""
+    try:
+        qty_str = format_quantity(symbol, qty)
+        exit_price = get_mark_price_multi(symbol)
+        if exit_price is None:
+            raise Exception("无法获取有效价格")
+
+        rate_limiter.wait()
+        order = client.futures_create_order(
+            symbol=symbol,
+            side='BUY',
+            type='MARKET',
+            quantity=qty_str,
+            reduceOnly=True,
+            workingType='MARK_PRICE'
+        )
+        profit = (entry_price - exit_price) * qty
+        fee_open = entry_price * qty * 0.0004
+        fee_close = exit_price * qty * 0.0006
+        total_fee = fee_open + fee_close
+        net_profit = profit - total_fee
+        margin = entry_price * qty / float(logger.lev) if logger and hasattr(logger, 'lev') else 0
+        roi = (net_profit / margin * 100) if margin > 0 else 0
+        pct_change = (exit_price - entry_price) / entry_price * 100
+        pct_sign = "+" if pct_change >= 0 else ""
+        if logger:
+            color = "#FF69B4" if "止盈" in reason or "止损" in reason else "#00FFAA"
+            profit_color = "#00FFAA" if net_profit >= 0 else "#FF69B4"
+            profit_sign = "+" if net_profit >= 0 else ""
+            log_text = (
+                f"<span style='color:{color}'>🎯 {datetime.now().strftime('%H:%M:%S')} "
+                f"<a href='https://www.binance.com/en/futures/{symbol}' style='color:{color}; text-decoration:underline;'>{symbol}</a> "
+                f"已平空！数量:{qty_str} | {reason}{condition}</span><br>"
+                f"<span style='color:#FFFF00'>→ 开仓价: {entry_price:.4f} | 平仓价: {exit_price:.4f} | 涨跌幅: {pct_sign}{pct_change:.2f}%</span><br>"
+                f"<span style='color:{profit_color}'>→ 盈亏: {profit_sign}{profit:.4f} USDT | 手续费: {total_fee:.4f} USDT | 净利润: {profit_sign}{net_profit:.4f} USDT | ROI: {profit_sign}{roi:.2f}%</span>"
+            )
+            if strategy:
+                log_text += f"<br><span style='color:#FFD700'>→ 策略: {strategy}</span>"
+
+            logger.log_signal.log_signal.emit(log_text)
+            tg_text = (
+                f"🎯 <a href='https://www.binance.com/en/futures/{symbol}'>{symbol}</a> 平仓通知\n"
+                f"类型: {reason}{condition}\n数量: {qty_str}\n开仓价: {entry_price:.4f}\n平仓价: {exit_price:.4f}\n"
+                f"涨跌幅: {pct_sign}{pct_change:.2f}%\n盈亏: {profit_sign}{profit:.4f} USDT\n"
+                f"手续费: {total_fee:.4f} USDT\n净利润: {profit_sign}{net_profit:.4f} USDT\nROI: {profit_sign}{roi:.2f}%"
+            )
+            if strategy:
+                tg_text += f"\n策略: {strategy}"
+
+            send_telegram_message(tg_text)
+        return order, net_profit
+    except Exception as e:
+        err = f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 平空失败: {symbol} {e}</span>"
+        if logger:
+            logger.log_signal.log_signal.emit(err)
+        print(err)
+        return None, 0
+
+
+def close_long(symbol, qty, entry_price, reason="", condition="", logger=None, strategy=""):
+    """平多单"""
+    try:
+        qty_str = format_quantity(symbol, qty)
+        exit_price = get_mark_price_multi(symbol)
+        if exit_price is None:
+            raise Exception("无法获取有效价格")
+
+        rate_limiter.wait()
+        order = client.futures_create_order(
+            symbol=symbol,
+            side='SELL',
+            type='MARKET',
+            quantity=qty_str,
+            reduceOnly=True,
+            workingType='MARK_PRICE'
+        )
+        profit = (exit_price - entry_price) * qty
+        fee_open = entry_price * qty * 0.0004
+        fee_close = exit_price * qty * 0.0006
+        total_fee = fee_open + fee_close
+        net_profit = profit - total_fee
+        margin = entry_price * qty / float(logger.lev) if logger and hasattr(logger, 'lev') else 0
+        roi = (net_profit / margin * 100) if margin > 0 else 0
+        pct_change = (exit_price - entry_price) / entry_price * 100
+        pct_sign = "+" if pct_change >= 0 else ""
+        if logger:
+            color = "#FF69B4" if "止盈" in reason or "止损" in reason else "#00FFAA"
+            profit_color = "#00FFAA" if net_profit >= 0 else "#FF69B4"
+            profit_sign = "+" if net_profit >= 0 else ""
+            log_text = (
+                f"<span style='color:{color}'>🎯 {datetime.now().strftime('%H:%M:%S')} "
+                f"<a href='https://www.binance.com/en/futures/{symbol}' style='color:{color}; text-decoration:underline;'>{symbol}</a> "
+                f"已平多！数量:{qty_str} | {reason}{condition}</span><br>"
+                f"<span style='color:#FFFF00'>→ 开仓价: {entry_price:.4f} | 平仓价: {exit_price:.4f} | 涨跌幅: {pct_sign}{pct_change:.2f}%</span><br>"
+                f"<span style='color:{profit_color}'>→ 盈亏: {profit_sign}{profit:.4f} USDT | 手续费: {total_fee:.4f} USDT | 净利润: {profit_sign}{net_profit:.4f} USDT | ROI: {profit_sign}{roi:.2f}%</span>"
+            )
+            if strategy:
+                log_text += f"<br><span style='color:#FFD700'>→ 策略: {strategy}</span>"
+
+            logger.log_signal.log_signal.emit(log_text)
+            tg_text = (
+                f"🎯 <a href='https://www.binance.com/en/futures/{symbol}'>{symbol}</a> 平仓通知\n"
+                f"类型: {reason}{condition}\n数量: {qty_str}\n开仓价: {entry_price:.4f}\n平仓价: {exit_price:.4f}\n"
+                f"涨跌幅: {pct_sign}{pct_change:.2f}%\n盈亏: {profit_sign}{profit:.4f} USDT\n"
+                f"手续费: {total_fee:.4f} USDT\n净利润: {profit_sign}{net_profit:.4f} USDT\nROI: {profit_sign}{roi:.2f}%"
+            )
+            if strategy:
+                tg_text += f"\n策略: {strategy}"
+
+            send_telegram_message(tg_text)
+        return order, net_profit
+    except Exception as e:
+        err = f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 平多失败: {symbol} {e}</span>"
+        if logger:
+            logger.log_signal.log_signal.emit(err)
+        print(err)
+        return None, 0
+
+
+# 线程安全日志信号
+class LogSignal(QObject):
+    log_signal = pyqtSignal(str)
+
+
+class PositionSignal(QObject):
+    update_signal = pyqtSignal(str)
+
+
+class ProgressSignal(QObject):
+    update_signal = pyqtSignal(int, int, int, str)  # 新增状态消息参数
+
+
+class TradingModel:
+    """机器学习交易模型类"""
+
+    def __init__(self):
+        self.model = None
+        self.accuracy = 0.0
+        self.last_prediction = {}
+        self.last_prediction_time = "--"
+        self.model_loaded = False
+        self.model_trained = False
+        self.progress_signal = None
+
+    def set_progress_signal(self, progress_signal):
+        self.progress_signal = progress_signal
+
+    def load_model(self, model_path="model.pkl"):
+        """加载预训练模型"""
+        try:
+            if not os.path.exists(model_path):
+                self.model_loaded = False
+                return False
+
+            self.model = joblib.load(model_path)
+            self.model_loaded = True
+            self.model_trained = True
+            return True
+        except Exception as e:
+            print(f"加载模型失败: {e}")
+            self.model_loaded = False
+            return False
+
+    def save_model(self, model_path="model.pkl"):
+        """保存模型"""
+        if self.model is None:
+            return False
+        try:
+            joblib.dump(self.model, model_path)
+            return True
+        except Exception as e:
+            print(f"保存模型失败: {e}")
+            return False
+
+    # === 优化训练模型方法 ===
+    def train_model(self, symbol="BTCUSDT", interval="15m", limit=2000):
+        """训练模型"""
+        try:
+            # 更新进度
+            if self.progress_signal:
+                self.progress_signal.update_signal.emit(10, 100, 0, "正在获取历史数据...")
+
+            # 获取历史K线数据（带重试）
+            klines = []
+            for _ in range(3):  # 重试3次
+                try:
+                    rate_limiter.wait()
+                    klines = client.futures_klines(symbol=symbol, interval=interval, limit=min(1000, limit))
+                    if klines:
+                        break
+                except Exception as e:
+                    print(f"获取K线数据失败: {e}")
+                time.sleep(1)
+
+            if not klines or len(klines) < 100:
+                return False, "数据不足（需至少100条K线）"
+
+            # 更新进度
+            if self.progress_signal:
+                self.progress_signal.update_signal.emit(30, 100, 0, "准备训练数据...")
+
+            # 准备数据
+            data = self.prepare_training_data(klines)
+            if data is None or len(data) < 100:
+                return False, "数据准备失败"
+
+            # 划分训练集和测试集
+            X = data.drop(columns=['target'])
+            y = data['target']
+            X_train, X_test, y_train, y_test = train_test_split(
+                X, y, test_size=0.2, random_state=42, shuffle=False
+            )
+
+            # 更新进度
+            if self.progress_signal:
+                self.progress_signal.update_signal.emit(50, 100, 0, "训练模型中...")
+
+            # 创建并训练模型（使用梯度提升树）
+            self.model = GradientBoostingClassifier(
+                n_estimators=200,  # 增加树的数量
+                learning_rate=0.05,  # 降低学习率
+                max_depth=7,  # 增加树深度
+                min_samples_split=10,  # 增加分裂所需最小样本数
+                subsample=0.8,  # 使用子采样
+                random_state=42
+            )
+            self.model.fit(X_train, y_train)
+
+            # 更新进度
+            if self.progress_signal:
+                self.progress_signal.update_signal.emit(80, 100, 0, "评估模型...")
+
+            # 评估模型
+            y_pred = self.model.predict(X_test)
+            self.accuracy = accuracy_score(y_test, y_pred)
+
+            # 保存模型
+            self.save_model()
+
+            # 更新进度
+            if self.progress_signal:
+                self.progress_signal.update_signal.emit(100, 100, 0, "训练完成")
+
+            self.model_trained = True
+            return True, f"训练完成，准确率: {self.accuracy:.2%}"
+        except Exception as e:
+            return False, f"训练失败: {str(e)}"
+
+    def prepare_training_data(self, klines):
+        """准备训练数据"""
+        try:
+            # 转换K线数据为DataFrame
+            df = DataFrame(klines, columns=[
+                'open_time', 'open', 'high', 'low', 'close', 'volume',
+                'close_time', 'quote_asset_volume', 'number_of_trades',
+                'taker_buy_base_asset_volume', 'taker_buy_quote_asset_volume', 'ignore'
+            ])
+
+            # 转换数据类型
+            df['open'] = df['open'].astype(float)
+            df['high'] = df['high'].astype(float)
+            df['low'] = df['low'].astype(float)
+            df['close'] = df['close'].astype(float)
+            df['volume'] = df['volume'].astype(float)
+
+            # 计算特征
+            df['return'] = df['close'].pct_change()
+            df['volatility'] = df['return'].rolling(window=20).std()  # 增加窗口大小
+            df['range'] = (df['high'] - df['low']) / df['close']
+            df['volume_change'] = df['volume'].pct_change()
+
+            # 添加更多技术指标
+            df['ma_7'] = df['close'].rolling(window=7).mean()
+            df['ma_25'] = df['close'].rolling(window=25).mean()
+            df['ma_diff'] = df['ma_7'] - df['ma_25']
+            df['rsi'] = self.calculate_rsi(df['close'], 14)
+            df['macd'], df['signal_line'] = self.calculate_macd(df['close'])
+
+            # 计算目标（未来5个周期的回报）
+            df['future_return'] = df['close'].shift(-5) / df['close'] - 1
+            df['target'] = (df['future_return'] > 0).astype(int)
+
+            # 删除缺失值
+            df = df.dropna()
+
+            # 选择特征
+            features = ['return', 'volatility', 'range', 'volume_change',
+                        'ma_diff', 'rsi', 'macd', 'signal_line']
+            df = df[features + ['target']]
+
+            return df
+        except Exception as e:
+            print(f"准备数据失败: {e}")
+            return None
+
+    def calculate_rsi(self, series, period=14):
+        """计算相对强弱指数(RSI)"""
+        delta = series.diff(1)
+        gain = delta.where(delta > 0, 0)
+        loss = -delta.where(delta < 0, 0)
+
+        avg_gain = gain.rolling(window=period).mean()
+        avg_loss = loss.rolling(window=period).mean()
+
+        rs = avg_gain / avg_loss
+        rsi = 100 - (100 / (1 + rs))
+        return rsi
+
+    def calculate_macd(self, series, fast=12, slow=26, signal=9):
+        """计算MACD指标"""
+        ema_fast = series.ewm(span=fast, adjust=False).mean()
+        ema_slow = series.ewm(span=slow, adjust=False).mean()
+        macd_line = ema_fast - ema_slow
+        signal_line = macd_line.ewm(span=signal, adjust=False).mean()
+        return macd_line, signal_line
+
+    def predict(self, symbol, interval="15m", limit=200):
+        """预测市场走势"""
+        if not self.model_loaded or self.model is None:
+            return None, "模型未加载"
+
+        try:
+            # 获取最新K线数据
+            klines = get_recent_kline(symbol, interval, min(1000, limit))
+            if len(klines) < 100:
+                return None, "数据不足"
+
+            # 准备预测数据
+            data = self.prepare_training_data(klines)
+            if data is None or len(data) == 0:
+                return None, "数据准备失败"
+
+            # 使用最新数据预测
+            X = data.drop(columns=['target'], errors='ignore')
+            if len(X) == 0:
+                return None, "无有效特征数据"
+
+            # 获取最新数据点
+            latest = X.iloc[-1:].copy()
+
+            # 预测
+            prediction = self.model.predict(latest)
+            probability = self.model.predict_proba(latest)
+
+            # 保存预测结果
+            self.last_prediction = {
+                'symbol': symbol,
+                'prediction': prediction[0],
+                'probability': probability[0].max(),
+                'time': datetime.now().strftime("%H:%M:%S")
+            }
+            self.last_prediction_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            return prediction[0], f"{probability[0][1]:.2%}"
+        except Exception as e:
+            return None, f"预测失败: {str(e)}"
+
+
+class TrendIndicator(QWidget):
+    """趋势指示灯控件"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(20, 20)
+        self.trend = 0  # 0: 中性, 1: 多头, -1: 空头
+        self.setToolTip("市场趋势指标\n绿色：多头趋势\n红色：空头趋势\n黄色：中性")
+
+    def set_trend(self, trend):
+        """设置当前趋势并更新显示"""
+        self.trend = trend
+        self.update()  # 调用update()触发重绘
+
+    def paintEvent(self, event):
+        """绘制指示灯"""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        # 根据趋势选择颜色
+        if self.trend == 1:  # 多头趋势
+            color = QColor(0, 255, 0)  # 绿色
+        elif self.trend == -1:  # 空头趋势
+            color = QColor(255, 0, 0)  # 红色
+        else:  # 中性
+            color = QColor(255, 181, 96)  # 暗黄色 #FFB560
+
+        # 绘制圆形指示灯
+        painter.setBrush(QBrush(color))
+        painter.drawEllipse(0, 0, 20, 20)
+
+
+# === 量子态策略引擎 ===
+class QuantumStrategyEngine:
+    def __init__(self):
+        self.enable_top_short = True
+        self.enable_bottom_long = True
+        self.enable_ai_prediction = True
+        self.price_change_threshold = 5.0  # 涨跌幅阈值 (%)
+        self.max_shadow_ratio = 0.5  # 最大插针比例
+        self.ai_prediction_threshold = 0.7  # AI预测阈值
+        self.volume_multiplier = 3.0  # 成交量异常倍数
+        self.momentum_threshold = 0.02  # 动量指标阈值
+        self.model_type = "LightGBM"
+        self.model_loaded = False
+        self.model = None
+
+    def load_model(self, model_type="LightGBM"):
+        """加载预测模型"""
+        try:
+            model_path = f"{model_type}_bigkline_model.pkl"
+            if not os.path.exists(model_path):
+                self.model_loaded = False
+                return False
+
+            self.model = joblib.load(model_path)
+            self.model_loaded = True
+            self.model_type = model_type
+            return True
+        except Exception as e:
+            print(f"加载模型失败: {e}")
+            self.model_loaded = False
+            return False
+
+    def detect_large_kline(self, kline):
+        """检测大K线"""
+        try:
+            open_p = float(kline[1])
+            close_p = float(kline[4])
+            high_p = float(kline[2])
+            low_p = float(kline[3])
+
+            # 计算涨跌幅
+            price_change = abs(close_p - open_p) / open_p * 100
+
+            # 计算实体比例
+            body_size = abs(close_p - open_p)
+            total_range = high_p - low_p
+            body_ratio = body_size / total_range if total_range > 0 else 0
+
+            # 检查是否为大K线
+            if price_change >= self.price_change_threshold and body_ratio >= (1 - self.max_shadow_ratio):
+                # 阳线还是阴线
+                is_yang = close_p > open_p
+                return True, is_yang
+
+            return False, False
+        except:
+            return False, False
+
+    def predict_big_kline(self, klines):
+        """预测下一根K线是否为大K线"""
+        if not self.model_loaded or self.model is None:
+            return 0.0
+
+        try:
+            # 准备特征数据
+            features = self.prepare_features(klines)
+            if features is None:
+                return 0.0
+
+            # 预测
+            probability = self.model.predict_proba([features])[0][1]
+            return probability
+        except:
+            return 0.0
+
+    def prepare_features(self, klines):
+        """准备预测特征"""
+        try:
+            # 使用最近5根K线
+            if len(klines) < 5:
+                return None
+
+            features = []
+            for i in range(1, 6):
+                k = klines[-i]
+                open_p = float(k[1])
+                close_p = float(k[4])
+                high_p = float(k[2])
+                low_p = float(k[3])
+                volume = float(k[5])
+
+                # 计算特征
+                price_change = (close_p - open_p) / open_p
+                body_ratio = abs(close_p - open_p) / (high_p - low_p) if (high_p - low_p) > 0 else 0
+                volume_change = volume / float(klines[-i-1][5]) if i < len(klines)-1 else 1
+
+                features.extend([open_p, close_p, high_p, low_p, volume, price_change, body_ratio, volume_change])
+
+            return features
+        except:
+            return None
+
+
+class TradeBotUI(ResizableWindow):
+    def __init__(self):
+        super().__init__()
+
+        # 交易历史记录
+        self.trade_history = []
+        self.total_trades = 0
+        self.wins = 0
+        self.pnl_sum = 0.0
+        self.last_trade_time = "--"
+        self.session_trades = []  # 当前会话的交易记录
+        self.session_start_time = None  # 当前会话开始时间
+
+        # 机器学习模型
+        self.trading_model = TradingModel()
+        self.ai_trades = 0
+        self.ai_profit = 0.0
+        self.ai_win_rate = 0.0
+
+        # 量子态策略引擎
+        self.quantum_engine = QuantumStrategyEngine()
+
+        self.setWindowTitle("STONKS 自动交易策略机器人 [AI-Forced]")
+        self.setGeometry(720, 360, 850, 700)  # 增加窗口高度以适应新元素
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
+        self.setMouseTracking(True)
+        self._dragging = False  # 初始化拖动状态
+        self._resizing = False
+        self._resize_start_pos = None
+        self._resize_start_size = None
+        self.installEventFilter(self)
+        self.setStyleSheet(""" 
+            QWidget { 
+                background-color: #0a1419; 
+                color: #fff;
+                font-family: "Microsoft YaHei";
+            }
+            QGroupBox {
+                background: #0f1d23; 
+                border: 2px solid #29ffe7;
+                border-radius: 10px;
+                margin-top: 1.5ex;
+                padding: 15px 10px;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                subcontrol-position: top center;
+                padding: 0 10px;
+                color: #29ffe7;
+                font-weight: bold;
+                font-size: 18px;
+            }
+            QLineEdit, QComboBox, QSpinBox {
+                border: 2px solid #29ffe7;
+                border-radius: 15px;
+                font-size: 16px; 
+                color: #29ffe7;
+                background-color: #1a2b35; 
+                padding-left: 12px; 
+                padding-right: 8px;
+                height: 36px;
+                min-width: 100px;
+            }
+            QComboBox QAbstractItemView { 
+                background: #0f1d23; 
+                color: #29ffe7; 
+                font-size: 16px;
+            }
+            QTextBrowser {
+                background: #0f1d23; 
+                color: #29ffe7; 
+                border: none; 
+                border-radius: 12px;
+                font-family: "Consolas";
+                font-size: 14px;
+                padding: 15px;
+            }
+            QLabel {
+                color: #b0e0e6;
+                font-size: 15px;
+                font-weight: bold;
+            }
+            QPushButton {
+                font-size: 20px;
+                font-weight: bold;
+                min-height: 55px;
+                min-width: 200px;
+                border-radius: 25px;
+            }
+            QCheckBox {
+                font-size: 15px;
+                color: #b0e0e6;
+            }
+            QCheckBox::indicator {
+                width: 15px;
+                height: 15px;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #00FFAA;
+                border: 1px solid #00FFAA;
+            }
+            QRadioButton {
+                font-size: 15px;
+                color: #b0e0e6;
+            }
+            QRadioButton::indicator:checked {
+                background-color: #00FFAA;
+                border: 1px solid #00FFAA;
+            }
+            QProgressBar {
+                border: 2px solid #29ffe7;
+                border-radius: 10px;
+                text-align: center;
+                background-color: #1a2b35;
+                color: #29ffe7;
+                font-size: 14px;
+                height: 10px;
+            }
+            QProgressBar::chunk {
+                background-color: #00FFAA;
+                border-radius: 8px;
+            }
+            QPushButton#windowButton {
+                min-height: 12px;
+                min-width: 12px;
+                max-height: 12px;
+                max-width: 12px;
+                border-radius: 2px;  /* 微圆角 */
+                border: none;
+                margin: 0px;
+                padding: 0px;
+            }
+            QPushButton#minimizeButton {
+                background-color: #2effc0;   /* 最小化按钮：薄荷绿 */
+                color: #ff69b4;              /* 字体颜色：粉红色 */
+                min-height: 12px;
+                min-width: 12px;
+                max-height: 12px;
+                max-width: 12px;
+                border-radius: 2px;
+                border: none;
+            }
+            QPushButton#maximizeButton {
+                background-color: #ffd966;  /* 最大化按钮：柠檬黄 */
+                color: #ff69b4;             /* 字体颜色：粉红色 */
+                min-height: 12px;
+                min-width: 12px;
+                max-height: 12px;
+                max-width: 12px;
+                border-radius: 2px;
+                border: none;
+            }
+            QPushButton#closeButton {
+                background-color: #ff6f91;  /* 关闭按钮：柔和红粉 */
+                color: #ff69b4;             /* 字体颜色：粉红色 */
+                min-height: 12px;
+                min-width: 12px;
+                max-height: 12px;
+                max-width: 12px;
+                border-radius: 2px;
+                border: none;
+            }
+            QTabWidget::pane {
+                border: 2px solid #29ffe7;
+                border-radius: 10px;
+                background: #0f1d23;
+                margin-top: 5px;
+            }
+            QTabBar::tab {
+                background: #0f1d23;
+                color: #b0e0e6;
+                border: 1px solid #29ffe7;
+                border-bottom: none;
+                border-top-left-radius: 5px;
+                border-top-right-radius: 5px;
+                min-width: 100px;
+                padding: 5px;
+                margin-right: 2px;
+            }
+            QTabBar::tab:selected {
+                background: #1a2b35;
+                color: #29ffe7;
+                font-weight: bold;
+            }
+        """)
+        # === 添加右下角的缩放控件 ===
+        self.size_grip = QSizeGrip(self)
+        self.size_grip.setFixedSize(16, 16)
+        self.size_grip.move(self.width() - 16, self.height() - 16)
+        self.size_grip.raise_()
+
+        # 主布局
+        main_layout = QVBoxLayout(self)
+        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(15, 15, 15, 15)
+
+        # 标题栏布局
+        title_bar_layout = QHBoxLayout()
+
+        # 添加趋势指示灯到左上角
+        self.trend_indicator = TrendIndicator()
+        self.trend_indicator.setFixedSize(20, 20)
+        self.trend_indicator.setToolTip("市场趋势指标\n绿色: 多头趋势\n红色: 空头趋势\n黄色: 中性")
+        title_bar_layout.addWidget(self.trend_indicator)
+
+        # 窗口控制按钮
+        window_controls_layout = QHBoxLayout()
+        window_controls_layout.addStretch()
+        self.minimize_btn = QPushButton("")
+        self.minimize_btn.setObjectName("minimizeButton")
+        self.minimize_btn.setFixedSize(15, 15)  # 与 QCheckBox 大小一致
+        self.minimize_btn.clicked.connect(self.showMinimized)
+        window_controls_layout.addWidget(self.minimize_btn)
+        self.maximize_btn = QPushButton("")
+        self.maximize_btn.setObjectName("maximizeButton")
+        self.maximize_btn.setFixedSize(15, 15)  # 与 QCheckBox 大小一致
+        self.maximize_btn.clicked.connect(self.toggleMaximized)
+        window_controls_layout.addWidget(self.maximize_btn)
+        self.close_btn = QPushButton("")
+        self.close_btn.setObjectName("closeButton")
+        self.close_btn.setFixedSize(15, 15)  # 与 QCheckBox 大小一致
+        self.close_btn.clicked.connect(self.close)
+        window_controls_layout.addWidget(self.close_btn)
+
+        title_bar_layout.addStretch()
+        title_bar_layout.addLayout(window_controls_layout)
+        main_layout.addLayout(title_bar_layout)
+
+        # 标题
+        title = QLabel('STONKS 自动交易策略机器人')
+        title.setFont(QFont("Arial Black", 87, QFont.Black))  # 87pt，加粗
+        title.setStyleSheet("""
+            color: #00FFFF; 
+            margin-bottom: 15px;
+            text-shadow: 0 0 8px rgba(0, 255, 255, 0.7);
+            QFont.Black + font-weight: 900;
+            font-size: 36px;
+        """)
+        title.setAlignment(Qt.AlignCenter)
+        main_layout.addWidget(title)
+
+        sep_line = QFrame()
+        sep_line.setFrameShape(QFrame.HLine)
+        sep_line.setFrameShadow(QFrame.Sunken)
+        sep_line.setStyleSheet("background-color: #29FFE7; height: 2px; margin: 5px 0;")
+        main_layout.addWidget(sep_line)
+
+        # 创建选项卡
+        self.tab_widget = QTabWidget()
+        main_layout.addWidget(self.tab_widget)
+
+        # 交易设置页面
+        self.trade_settings_page = QWidget()
+        self.tab_widget.addTab(self.trade_settings_page, "交易设置")
+        trade_settings_layout = QVBoxLayout(self.trade_settings_page)
+        trade_settings_layout.setSpacing(10)
+        trade_settings_layout.setContentsMargins(5, 5, 5, 5)
+
+        # === 交易控制区域 ===
+        mode_group = QGroupBox("交易控制")
+        mode_layout = QGridLayout()
+        mode_layout.setContentsMargins(10, 10, 10, 10)
+        mode_layout.setHorizontalSpacing(10)
+        mode_layout.setVerticalSpacing(10)
+
+        # 交易模式选择
+        mode_layout.addWidget(QLabel("交易模式:"), 0, 0)
+        self.mode_group = QButtonGroup(self)
+        self.mode_short = QRadioButton("连阳做空")
+        self.mode_short.setChecked(True)
+        self.mode_short.setToolTip("连续阳线时做空")
+        self.mode_group.addButton(self.mode_short, 1)
+        mode_layout.addWidget(self.mode_short, 0, 1)
+
+        self.mode_long = QRadioButton("连阴做多")
+        self.mode_long.setToolTip("连续阴线时做多")
+        self.mode_group.addButton(self.mode_long, 2)
+        mode_layout.addWidget(self.mode_long, 0, 2)
+
+        self.mode_both = QRadioButton("同时模式")
+        self.mode_both.setToolTip("同时启用做多和做空")
+        self.mode_group.addButton(self.mode_both, 3)
+        mode_layout.addWidget(self.mode_both, 0, 3)
+
+        # 止盈止损模式选择
+        mode_layout.addWidget(QLabel("止盈止损模式:"), 1, 0)
+        self.sltp_mode_group = QButtonGroup(self)
+        self.mode_roi = QRadioButton("ROI模式")
+        self.mode_roi.setChecked(True)
+        self.mode_roi.setToolTip("基于投资回报率的止盈止损")
+        self.sltp_mode_group.addButton(self.mode_roi, 1)
+        mode_layout.addWidget(self.mode_roi, 1, 1)
+
+        self.mode_kline = QRadioButton("K线数模式")
+        self.mode_kline.setToolTip("基于K线数量的止盈止损")
+        self.sltp_mode_group.addButton(self.mode_kline, 2)
+        mode_layout.addWidget(self.mode_kline, 1, 2)
+
+        self.mode_sltp_both = QRadioButton("双模式")
+        self.mode_sltp_both.setToolTip("同时使用ROI和K线数模式")
+        self.sltp_mode_group.addButton(self.mode_sltp_both, 3)
+        mode_layout.addWidget(self.mode_sltp_both, 1, 3)
+
+        mode_group.setLayout(mode_layout)
+        trade_settings_layout.addWidget(mode_group)
+
+        # 交易策略参数
+        strategy_group = QGroupBox("交易策略参数")
+        strategy_layout = QGridLayout()
+        strategy_layout.setHorizontalSpacing(10)
+        strategy_layout.setVerticalSpacing(10)
+        strategy_layout.setContentsMargins(10, 10, 10, 10)
+        strategy_layout.addWidget(QLabel("买入金额 (USDT):"), 0, 0)
+        self.money_edit = QLineEdit("2")
+        self.money_edit.setMaximumWidth(80)
+        self.money_edit.setToolTip("每笔交易投入的USDT金额，建议≥2以满足最低限额要求")
+        strategy_layout.addWidget(self.money_edit, 0, 1)
+        strategy_layout.addWidget(QLabel("杠杆倍数:"), 0, 2)
+        self.leverage_edit = QLineEdit("5")
+        self.leverage_edit.setMaximumWidth(80)
+        self.leverage_edit.setToolTip("交易杠杆倍数，影响ROI计算")
+        strategy_layout.addWidget(self.leverage_edit, 0, 3)
+        strategy_layout.addWidget(QLabel("K线周期:"), 0, 4)
+        self.kline_combo = QComboBox()
+        self.kline_combo.addItems(["15m", "1h", "4h", "1d"])
+        self.kline_combo.setCurrentIndex(0)
+        self.kline_combo.setMaximumWidth(80)
+        self.kline_combo.setToolTip("K线周期，用于检测连续阳/阴线")
+        strategy_layout.addWidget(self.kline_combo, 0, 5)
+        strategy_layout.addWidget(QLabel("最大持仓数:"), 0, 6)
+        self.max_positions_edit = QLineEdit("2")  # 默认2，可自定义（如10）
+        self.max_positions_edit.setMaximumWidth(80)
+        self.max_positions_edit.setToolTip("允许同时持仓的最大币种数量（例如10）")
+        strategy_layout.addWidget(self.max_positions_edit, 0, 7)
+        strategy_layout.addWidget(QLabel("做空连阳线数:"), 1, 0)
+        self.green_edit = QLineEdit("3")
+        self.green_edit.setMaximumWidth(80)
+        self.green_edit.setToolTip("触发做空所需的连续阳线数量")
+        strategy_layout.addWidget(self.green_edit, 1, 1)
+        strategy_layout.addWidget(QLabel("做空允许夹杂阴线数:"), 1, 2)
+        self.allow_mixed_short = QLineEdit("1")
+        self.allow_mixed_short.setMaximumWidth(80)
+        self.allow_mixed_short.setToolTip("做空中允许夹杂的阴线数量")
+        strategy_layout.addWidget(self.allow_mixed_short, 1, 3)
+        strategy_layout.addWidget(QLabel("做空阴线确认秒数:"), 1, 4)
+        self.yin_confirm_spin = QSpinBox()
+        self.yin_confirm_spin.setValue(5)
+        self.yin_confirm_spin.setMinimum(2)
+        self.yin_confirm_spin.setMaximum(180)
+        self.yin_confirm_spin.setMaximumWidth(80)
+        self.yin_confirm_spin.setToolTip("做空前确认阴线的持续时间（秒）")
+        strategy_layout.addWidget(self.yin_confirm_spin, 1, 5)
+        self.switch_turn_yin = QCheckBox("转阴才买空")
+        self.switch_turn_yin.setChecked(True)
+        self.switch_turn_yin.setToolTip("启用后需确认当前K线为阴线才开空")
+        strategy_layout.addWidget(self.switch_turn_yin, 1, 6, 1, 2)
+        strategy_layout.addWidget(QLabel("做多连阴线数:"), 2, 0)
+        self.red_edit = QLineEdit("3")
+        self.red_edit.setMaximumWidth(80)
+        self.red_edit.setToolTip("触发做多所需的连续阴线数量")
+        strategy_layout.addWidget(self.red_edit, 2, 1)
+        strategy_layout.addWidget(QLabel("做多允许夹杂阳线数:"), 2, 2)
+        self.allow_mixed_long = QLineEdit("1")
+        self.allow_mixed_long.setMaximumWidth(80)
+        self.allow_mixed_long.setToolTip("做多中允许夹杂的阳线数量")
+        strategy_layout.addWidget(self.allow_mixed_long, 2, 3)
+        strategy_layout.addWidget(QLabel("做多阳线确认秒数:"), 2, 4)
+        self.yang_confirm_spin = QSpinBox()
+        self.yang_confirm_spin.setValue(5)
+        self.yang_confirm_spin.setMinimum(2)
+        self.yang_confirm_spin.setMaximum(180)
+        self.yang_confirm_spin.setMaximumWidth(80)
+        self.yang_confirm_spin.setToolTip("做多前确认阳线的持续时间（秒）")
+        strategy_layout.addWidget(self.yang_confirm_spin, 2, 5)
+        self.switch_turn_yang = QCheckBox("转阳才买多")
+        self.switch_turn_yang.setChecked(True)
+        self.switch_turn_yang.setToolTip("启用后需确认当前K线为阳线才开多")
+        strategy_layout.addWidget(self.switch_turn_yang, 2, 6, 1, 2)
+        strategy_group.setLayout(strategy_layout)
+        trade_settings_layout.addWidget(strategy_group)
+
+        # 止损设置
+        stoploss_group = QGroupBox("止损设置")
+        stoploss_layout = QGridLayout()
+        stoploss_layout.setHorizontalSpacing(10)
+        stoploss_layout.setVerticalSpacing(5)
+        stoploss_layout.setContentsMargins(10, 10, 10, 10)
+        stoploss_layout.addWidget(QLabel("K线数止损调整数:"), 0, 0)
+        self.stoploss_edit = QLineEdit("1")
+        self.stoploss_edit.setMaximumWidth(50)
+        self.stoploss_edit.setToolTip("K线模式下，触发止损的K线数量")
+        stoploss_layout.addWidget(self.stoploss_edit, 0, 1)
+        stoploss_layout.addWidget(QLabel("K线止损提前秒数:"), 0, 2)
+        self.stoploss_advance_edit = QLineEdit("30")
+        self.stoploss_advance_edit.setMaximumWidth(50)
+        self.stoploss_advance_edit.setToolTip("K线模式下，提前于K线结束的秒数")
+        stoploss_layout.addWidget(self.stoploss_advance_edit, 0, 3)
+        self.check_stoploss = QCheckBox("启用K线止损")
+        self.check_stoploss.setChecked(True)
+        self.check_stoploss.setToolTip("启用基于K线数量的止损")
+        stoploss_layout.addWidget(self.check_stoploss, 1, 0)
+        self.check_roi_stoploss = QCheckBox("启用ROI止损")
+        self.check_roi_stoploss.setChecked(True)
+        self.check_roi_stoploss.setToolTip("启用于投资回报率的止损")
+        stoploss_layout.addWidget(self.check_roi_stoploss, 2, 0)
+        stoploss_layout.addWidget(QLabel("ROI止损百分比(%):"), 2, 1)
+        self.stop_roi_edit = QLineEdit("3")
+        self.stop_roi_edit.setMaximumWidth(50)
+        self.stop_roi_edit.setToolTip("ROI模式下，触发止损的保证金收益率（%）")
+        stoploss_layout.addWidget(self.stop_roi_edit, 2, 2)
+        stoploss_group.setLayout(stoploss_layout)
+        # 止盈设置
+        takeprofit_group = QGroupBox("止盈设置")
+        takeprofit_layout = QGridLayout()
+        takeprofit_layout.setHorizontalSpacing(10)
+        takeprofit_layout.setVerticalSpacing(5)
+        takeprofit_layout.setContentsMargins(10, 10, 10, 10)
+        takeprofit_layout.addWidget(QLabel("K线数止盈调整数:"), 0, 0)
+        self.takeprofit_edit = QLineEdit("1")
+        self.takeprofit_edit.setMaximumWidth(50)
+        self.takeprofit_edit.setToolTip("K线模式下，触发止盈的K线数量")
+        takeprofit_layout.addWidget(self.takeprofit_edit, 0, 1)
+        takeprofit_layout.addWidget(QLabel("K线止盈提前秒数:"), 0, 2)
+        self.takeprofit_advance_edit = QLineEdit("30")
+        self.takeprofit_advance_edit.setMaximumWidth(50)
+        self.takeprofit_advance_edit.setToolTip("K线模式下，提前于K线结束的秒数")
+        takeprofit_layout.addWidget(self.takeprofit_advance_edit, 0, 3)
+        self.check_takeprofit = QCheckBox("启用K线止盈")
+        self.check_takeprofit.setChecked(True)
+        self.check_takeprofit.setToolTip("启用基于K线数量的止盈")
+        takeprofit_layout.addWidget(self.check_takeprofit, 1, 0)
+        self.check_roi_takeprofit = QCheckBox("启用ROI止盈")
+        self.check_roi_takeprofit.setChecked(True)
+        self.check_roi_takeprofit.setToolTip("启用基于投资回报率的止盈")
+        takeprofit_layout.addWidget(self.check_roi_takeprofit, 2, 0)
+        takeprofit_layout.addWidget(QLabel("ROI止盈百分比(%):"), 2, 1)
+        self.take_roi_edit = QLineEdit("10")
+        self.take_roi_edit.setMaximumWidth(50)
+        self.take_roi_edit.setToolTip("ROI模式下，触发止盈的保证金收益率（%）")
+        takeprofit_layout.addWidget(self.take_roi_edit, 2, 2)
+        takeprofit_group.setLayout(takeprofit_layout)
+        hl_stop_group = QHBoxLayout()
+        hl_stop_group.addWidget(stoploss_group)
+        hl_stop_group.addSpacing(15)
+        hl_stop_group.addWidget(takeprofit_group)
+        trade_settings_layout.addLayout(hl_stop_group)
+
+        # 策略按钮
+        button_layout = QHBoxLayout()
+        button_layout.setContentsMargins(15, 10, 15, 10)
+        self.start_btn = QPushButton("🚀 启动策略")
+        self.start_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #00FF00; 
+                color: #222; 
+                border: 2px solid #00CC88; 
+                border-radius: 20px;
+            }
+            QPushButton:hover {
+                background-color: #00CC88; 
+            }
+            QPushButton:pressed {
+                background-color: #222; 
+                color: #00FF00; 
+                border: 2px solid #00FF00; 
+            }
+        """)
+        self.start_btn.setMinimumHeight(40)
+        self.stop_btn = QPushButton("⛔ 停止策略")
+        self.stop_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #FFB560; 
+                color: #222; 
+                border: 2px solid #E09040; 
+                border-radius: 20px;
+            }
+            QPushButton:hover {
+                background-color: #CC9040; 
+            }
+            QPushButton:pressed {
+                background-color: #222; 
+                color: #FFB560; 
+                border: 2px solid #FFB560; 
+            }
+        """)
+        self.stop_btn.setMinimumHeight(40)
+        button_layout.addStretch()
+        button_layout.addWidget(self.start_btn)
+        button_layout.addSpacing(20)
+        button_layout.addWidget(self.stop_btn)
+        button_layout.addStretch()
+        trade_settings_layout.addLayout(button_layout)
+
+        # 持仓状态
+        position_layout = QHBoxLayout()
+        self.position_label = QLabel("当前持仓: 0/2 | ROI止盈:10% | ROI止损:3% | K线止盈:1 | K线止损:1")
+        self.position_label.setStyleSheet("font-size: 15px; color: #00FF00; font-weight: bold;")
+        self.position_label.setAlignment(Qt.AlignCenter)
+        position_layout.addWidget(self.position_label)
+        trade_settings_layout.addLayout(position_layout)
+
+        # 进度条
+        progress_group = QGroupBox("监控进度")
+        progress_layout = QVBoxLayout()
+        progress_layout.setSpacing(5)
+        progress_layout.setContentsMargins(10, 10, 10, 10)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setStyleSheet("")
+        progress_layout.addWidget(self.progress_bar)
+        self.progress_percent_label = QLabel("扫描进度: 0%")
+        self.progress_percent_label.setStyleSheet("font-size: 12px; color: #B0E0E6; font-weight: bold;")
+        self.progress_percent_label.setAlignment(Qt.AlignCenter)
+        progress_layout.addWidget(self.progress_percent_label)
+        self.progress_label = QLabel("扫描币种: 0/0 | 候选币种: 0")
+        self.progress_label.setStyleSheet("font-size: 12px; color: #B0E0E6; font-weight: bold;")
+        self.progress_label.setAlignment(Qt.AlignCenter)
+        progress_layout.addWidget(self.progress_label)
+        progress_group.setLayout(progress_layout)
+        trade_settings_layout.addWidget(progress_group)
+
+        # 日志显示
+        log_group = QFrame()
+        log_group.setFrameShape(QFrame.StyledPanel)
+        log_layout = QVBoxLayout(log_group)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+
+        # 交易日志标题（居中）
+        log_title = QLabel("交易日志")
+        log_title.setAlignment(Qt.AlignCenter)
+        log_title.setStyleSheet("""
+            font-size: 18px;
+            font-weight: bold;
+            color: #29FFE7;
+            background-color: #0f1d23;
+            padding: 5px;
+            border-top-left-radius: 10px;
+            border-top-right-radius: 10px;
+            border-bottom: 2px solid #29ffe7;
+        """)
+        log_layout.addWidget(log_title)
+
+        self.text_log = QTextBrowser()
+        self.text_log.setOpenExternalLinks(False)
+        self.text_log.setOpenLinks(False)
+        self.text_log.anchorClicked.connect(self.open_symbol_url)
+        self.text_log.setMinimumWidth(600)
+        self.text_log.setOpenLinks(False)
+        self.text_log.anchorClicked.connect(self.open_symbol_url)
+        self.text_log.setReadOnly(True)
+        self.text_log.setMinimumHeight(200)
+        self.text_log.setStyleSheet("""
+            QTextBrowser {
+                background-color: #0f1d23; 
+                color: #00FFFF; 
+                border: 2px solid #29ffe7; 
+                border-top: none;
+                border-radius: 0 0 10px 10px;
+                font-family: "Consolas";
+                font-size: 12px; 
+                padding: 10px;
+            }
+        """)
+        self.text_log.setOpenExternalLinks(False)
+        self.text_log.anchorClicked.connect(self.open_url)
+
+        # === 收益统计面板 ===
+        self.pnl_group = QGroupBox("📊 收益概况")
+        pnl_layout = QVBoxLayout()
+        pnl_layout.setContentsMargins(15, 15, 15, 15)
+        pnl_layout.setSpacing(10)
+
+        self.pnl_label = QLabel("当前浮动盈亏：0.00 USDT")
+        pnl_layout.addWidget(self.pnl_label)
+
+        self.winrate_label = QLabel("胜率：0%")
+        pnl_layout.addWidget(self.winrate_label)
+
+        self.total_label = QLabel("总交易次数：0")
+        pnl_layout.addWidget(self.total_label)
+
+        self.last_time_label = QLabel("上次平仓：--")
+        pnl_layout.addWidget(self.last_time_label)
+
+        # 添加周期选择下拉框
+        self.period_label = QLabel("周期盈亏统计:")
+        pnl_layout.addWidget(self.period_label)
+
+        self.period_combo = QComboBox()
+        self.period_combo.addItems(["1小时", "4小时", "1天", "3天", "1周", "1月"])
+        self.period_combo.setCurrentIndex(0)
+        self.period_combo.setToolTip("选择统计周期")
+        self.period_combo.currentTextChanged.connect(self.update_periodic_pnl)
+        pnl_layout.addWidget(self.period_combo)
+
+        # 添加周期盈亏和胜率显示
+        self.period_pnl_label = QLabel("1小时盈亏：0.00 USDT")
+        pnl_layout.addWidget(self.period_pnl_label)
+
+        self.period_winrate_label = QLabel("1小时胜率：0.00%")
+        pnl_layout.addWidget(self.period_winrate_label)
+
+        # 添加清除历史按钮
+        self.clear_history_btn = QPushButton("清除历史数据")
+        self.clear_history_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #FF6F91; 
+                color: white; 
+                border-radius: 15px;
+                padding: 8px 20px;
+                font-size: 14px;
+            }
+            QPushButton:hover {
+                background-color: #FF4D6D;
+            }
+        """)
+        self.clear_history_btn.setFixedHeight(40)
+        self.clear_history_btn.clicked.connect(self.clear_trade_history_with_confirmation)
+        pnl_layout.addWidget(self.clear_history_btn, alignment=Qt.AlignCenter)
+
+        pnl_layout.addStretch(1)  # 添加弹性空间使按钮居中
+
+        self.pnl_group.setLayout(pnl_layout)
+        self.pnl_group.setFixedWidth(250)
+
+        log_pnl_layout = QHBoxLayout()
+        log_pnl_layout.addWidget(self.text_log, 3)
+        log_pnl_layout.addWidget(self.pnl_group, 1)
+        log_layout.addLayout(log_pnl_layout)
+        trade_settings_layout.addWidget(log_group, 1)
+
+        # === AI增强配置页面 ===
+        self.ai_config_page = QWidget()
+        self.tab_widget.addTab(self.ai_config_page, "AI增强配置")
+        ai_config_layout = QVBoxLayout(self.ai_config_page)
+        ai_config_layout.setSpacing(10)
+        ai_config_layout.setContentsMargins(5, 5, 5, 5)
+
+        # === 特殊交易模式配置 ===
+        special_config_group = QGroupBox("特殊交易模式配置")
+        special_config_layout = QHBoxLayout()
+        special_config_layout.setContentsMargins(10, 10, 10, 10)
+
+        # 假突破狙击配置
+        fake_breakout_group = QGroupBox("假突破狙击")
+        fake_breakout_layout = QGridLayout()
+        fake_breakout_layout.setContentsMargins(10, 10, 10, 10)
+        fake_breakout_layout.setHorizontalSpacing(10)
+        fake_breakout_layout.setVerticalSpacing(5)
+
+        # 添加启用复选框
+        self.enable_fake_breakout = QCheckBox("启用假突破狙击")
+        self.enable_fake_breakout.setChecked(False)
+        self.enable_fake_breakout.setToolTip("在连续阳线后出现长上影线时做空")
+        fake_breakout_layout.addWidget(self.enable_fake_breakout, 0, 0, 1, 2)
+
+        fake_breakout_layout.addWidget(QLabel("连续阳线数:"), 1, 0)
+        self.fake_green_count = QLineEdit("3")
+        self.fake_green_count.setMaximumWidth(50)
+        self.fake_green_count.setToolTip("触发假突破狙击的连续阳线数量")
+        fake_breakout_layout.addWidget(self.fake_green_count, 1, 1)
+
+        fake_breakout_layout.addWidget(QLabel("影线/实体比例:"), 2, 0)
+        self.shadow_ratio = QLineEdit("2.0")
+        self.shadow_ratio.setMaximumWidth(50)
+        self.shadow_ratio.setToolTip("上影线与实体长度的最小比例")
+        fake_breakout_layout.addWidget(self.shadow_ratio, 2, 1)
+
+        fake_breakout_layout.addWidget(QLabel("挂单偏移百分比(%):"), 3, 0)
+        self.fake_order_offset = QLineEdit("0.5")
+        self.fake_order_offset.setMaximumWidth(50)
+        self.fake_order_offset.setToolTip("挂单价格相对于最高价的偏移百分比")
+        fake_breakout_layout.addWidget(self.fake_order_offset, 3, 1)
+
+        fake_breakout_layout.addWidget(QLabel("量能放大倍数:"), 4, 0)
+        self.volume_ratio = QLineEdit("3.0")
+        self.volume_ratio.setMaximumWidth(50)
+        self.volume_ratio.setToolTip("当前量能相对于平均量能的最小倍数")
+        fake_breakout_layout.addWidget(self.volume_ratio, 4, 1)
+
+        fake_breakout_group.setLayout(fake_breakout_layout)
+
+        # 死亡十字闪电战配置
+        death_cross_group = QGroupBox("死亡十字闪电战")
+        death_cross_layout = QGridLayout()
+        death_cross_layout.setContentsMargins(10, 10, 10, 10)
+        death_cross_layout.setHorizontalSpacing(10)
+        death_cross_layout.setVerticalSpacing(5)
+
+        # 添加启用复选框
+        self.enable_death_cross = QCheckBox("启用死亡十字闪电战")
+        self.enable_death_cross.setChecked(False)
+        self.enable_death_cross.setToolTip("在出现死亡十字形态时做空")
+        death_cross_layout.addWidget(self.enable_death_cross, 0, 0, 1, 2)
+
+        death_cross_layout.addWidget(QLabel("杠杆倍数:"), 1, 0)
+        self.death_cross_leverage = QLineEdit("8")
+        self.death_cross_leverage.setMaximumWidth(50)
+        self.death_cross_leverage.setToolTip("死亡十字策略使用的杠杆倍数")
+        death_cross_layout.addWidget(self.death_cross_leverage, 1, 1)
+
+        death_cross_layout.addWidget(QLabel("确认K线数:"), 2, 0)
+        self.death_confirm_bars = QLineEdit("2")
+        self.death_confirm_bars.setMaximumWidth(50)
+        self.death_confirm_bars.setToolTip("确认死亡十字形态的K线数量")
+        death_cross_layout.addWidget(self.death_confirm_bars, 2, 1)
+
+        death_cross_layout.addWidget(QLabel("下影线/实体比例:"), 3, 0)
+        self.death_shadow_ratio = QLineEdit("2.0")
+        self.death_shadow_ratio.setMaximumWidth(50)
+        self.death_shadow_ratio.setToolTip("下影线与实体长度的最小比例")
+        death_cross_layout.addWidget(self.death_shadow_ratio, 3, 1)
+
+        death_cross_group.setLayout(death_cross_layout)
+
+        # 添加竖线分割
+        sep_line = QFrame()
+        sep_line.setFrameShape(QFrame.VLine)
+        sep_line.setFrameShadow(QFrame.Sunken)
+        sep_line.setStyleSheet("background-color: #29FFE7; width: 2px; margin: 0 15px;")
+
+        special_config_layout.addWidget(fake_breakout_group)
+        special_config_layout.addWidget(sep_line)
+        special_config_layout.addWidget(death_cross_group)
+        special_config_group.setLayout(special_config_layout)
+        ai_config_layout.addWidget(special_config_group)
+
+        # === AI检测功能配置 ===
+        ai_detection_group = QGroupBox("AI检测功能配置")
+        ai_detection_layout = QGridLayout()
+        ai_detection_layout.setContentsMargins(10, 10, 10, 10)
+        ai_detection_layout.setHorizontalSpacing(20)
+        ai_detection_layout.setVerticalSpacing(10)
+
+        # 市场情绪检测
+        self.market_sentiment = QCheckBox("市场情绪检测")
+        self.market_sentiment.setChecked(True)
+        self.market_sentiment.setToolTip("扫描Reddit加密货币板块，在极度贪婪时强化做空信号")
+        ai_detection_layout.addWidget(self.market_sentiment, 0, 0)
+
+        # 巨鲸监控系统
+        self.whale_monitor = QCheckBox("巨鲸监控系统")
+        self.whale_monitor.setChecked(True)
+        self.whale_monitor.setToolTip("监控币安、Bitfinex等交易所热钱包，检测100万美元以上大额转账")
+        ai_detection_layout.addWidget(self.whale_monitor, 0, 1)
+
+        # 异常检测引擎
+        self.anomaly_detection = QCheckBox("异常检测引擎")
+        self.anomaly_detection.setChecked(True)
+        self.anomaly_detection.setToolTip("使用孤立森林算法识别异常价格波动，检测到连续异常自动触发风控")
+        ai_detection_layout.addWidget(self.anomaly_detection, 1, 0)
+
+        # 新闻实时分析
+        self.news_analysis = QCheckBox("新闻实时分析")
+        self.news_analysis.setChecked(True)
+        self.news_analysis.setToolTip("聚合Cryptopanic、Cointelegraph等权威一手新闻源，NLP情感分析实时评分")
+        ai_detection_layout.addWidget(self.news_analysis, 1, 1)
+
+        ai_detection_group.setLayout(ai_detection_layout)
+        ai_config_layout.addWidget(ai_detection_group)
+
+        # === 功能增强控制 ===
+        enhancement_group = QGroupBox("功能增强控制")
+        enhancement_layout = QHBoxLayout()
+        enhancement_layout.setContentsMargins(10, 10, 10, 10)
+        enhancement_layout.setSpacing(20)
+
+        self.checkbox_resilience = QCheckBox("增强鲁棒性")
+        self.checkbox_resilience.setChecked(True)
+        self.checkbox_resilience.setToolTip("控制多源数据、重试和容错逻辑")
+        enhancement_layout.addWidget(self.checkbox_resilience)
+
+        self.checkbox_ai_roi = QCheckBox("智能化升级")
+        self.checkbox_ai_roi.setChecked(True)
+        self.checkbox_ai_roi.setToolTip("启用AI自动调整ROI止盈止损阈值")
+        enhancement_layout.addWidget(self.checkbox_ai_roi)
+
+        self.checkbox_user_tip = QCheckBox("用户友好提示")
+        self.checkbox_user_tip.setChecked(True)
+        self.checkbox_user_tip.setToolTip("交易前显示最大亏损提示")
+        enhancement_layout.addWidget(self.checkbox_user_tip)
+
+        self.checkbox_extreme_test = QCheckBox("测试极端场景")
+        self.checkbox_extreme_test.setChecked(True)
+        self.checkbox_extreme_test.setToolTip("模拟行情暴涨暴跌等极端场景")
+        enhancement_layout.addWidget(self.checkbox_extreme_test)
+
+        enhancement_group.setLayout(enhancement_layout)
+        # 设置功能增强控制栏框高度
+        enhancement_group.setFixedHeight(100)
+        ai_config_layout.addWidget(enhancement_group)
+
+        # === AI自动下单配置 ===
+        ai_auto_group = QGroupBox("AI 自动下单配置")
+        ai_auto_layout = QGridLayout()
+        ai_auto_layout.setContentsMargins(10, 10, 10, 10)
+        ai_auto_layout.setHorizontalSpacing(10)
+        ai_auto_layout.setVerticalSpacing(10)
+
+        # 第一行：启用复选框
+        self.ai_enable = QCheckBox("启用AI自动下单")
+        self.ai_enable.setChecked(False)
+        self.ai_enable.setToolTip("开启后由AI模型实时识别信号并自动执行下单/平仓")
+        ai_auto_layout.addWidget(self.ai_enable, 0, 0, 1, 4)  # 跨4列
+
+        ai_auto_layout.addWidget(QLabel("买入概率阈值(%):"), 1, 0)
+        self.ai_buy_th = QSpinBox()
+        self.ai_buy_th.setRange(50, 100);
+        self.ai_buy_th.setValue(80);
+        self.ai_buy_th.setSuffix("%")
+        ai_auto_layout.addWidget(self.ai_buy_th, 1, 1)
+
+        ai_auto_layout.addWidget(QLabel("卖出概率阈值(%):"), 1, 2)
+        self.ai_sell_th = QSpinBox()
+        self.ai_sell_th.setRange(50, 100);
+        self.ai_sell_th.setValue(70);
+        self.ai_sell_th.setSuffix("%")
+        ai_auto_layout.addWidget(self.ai_sell_th, 1, 3)
+
+        ai_auto_layout.addWidget(QLabel("AI最大持仓数:"), 2, 0)
+        self.ai_max_positions = QSpinBox()
+        self.ai_max_positions.setRange(1, 50);
+        self.ai_max_positions.setValue(2)
+        ai_auto_layout.addWidget(self.ai_max_positions, 2, 1)
+
+        ai_auto_layout.addWidget(QLabel("AI下单最小名义(USDT):"), 2, 2)
+        self.ai_min_notional = QSpinBox()
+        self.ai_min_notional.setRange(5, 10000);
+        self.ai_min_notional.setValue(5)
+        ai_auto_layout.addWidget(self.ai_min_notional, 2, 3)
+
+        ai_auto_group.setLayout(ai_auto_layout)
+        ai_config_layout.addWidget(ai_auto_group)
+
+        # === 机器学习模型控制 ===
+        ml_group = QGroupBox("机器学习模型控制")
+        ml_layout = QGridLayout()
+        ml_layout.setContentsMargins(10, 10, 10, 10)
+        ml_layout.setHorizontalSpacing(10)
+        ml_layout.setVerticalSpacing(10)
+
+        # 模型状态
+        self.model_status_label = QLabel("模型状态: 未加载")
+        ml_layout.addWidget(self.model_status_label, 0, 0, 1, 2)
+
+        # 准确率显示
+        self.model_accuracy_label = QLabel("准确率: --")
+        ml_layout.addWidget(self.model_accuracy_label, 0, 2, 1, 2)
+
+        # 训练按钮
+        self.train_model_btn = QPushButton("训练模型")
+        self.train_model_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #4CAF50;
+                color: white;
+                border-radius: 5px;
+                padding: 5px;
+            }
+            QPushButton:hover {
+                background-color: #45a049;
+            }
+        """)
+        self.train_model_btn.clicked.connect(self.train_ml_model)
+        ml_layout.addWidget(self.train_model_btn, 1, 0)
+
+        # 加载模型按钮
+        self.load_model_btn = QPushButton("加载模型")
+        self.load_model_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2196F3;
+                color: white;
+                border-radius: 5px;
+                padding: 5px;
+            }
+            QPushButton:hover {
+                background-color: #0b7dda;
+            }
+        """)
+        self.load_model_btn.clicked.connect(self.load_ml_model)
+        ml_layout.addWidget(self.load_model_btn, 1, 1)
+
+        # 保存模型按钮
+        self.save_model_btn = QPushButton("保存模型")
+        self.save_model_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #FF9800;
+                color: white;
+                border-radius: 5px;
+                padding: 5px;
+            }
+            QPushButton:hover {
+                background-color: #e68a00;
+            }
+        """)
+        self.save_model_btn.clicked.connect(self.save_ml_model)
+        ml_layout.addWidget(self.save_model_btn, 1, 2)
+
+        # 启用模型复选框
+        self.enable_ml_model = QCheckBox("启用模型预测")
+        self.enable_ml_model.setChecked(True)
+        self.enable_ml_model.setToolTip("启用模型预测作为开仓的辅助条件")
+        ml_layout.addWidget(self.enable_ml_model, 1, 3)
+
+        # 最新预测显示
+        self.prediction_label = QLabel("最新预测: --")
+        ml_layout.addWidget(self.prediction_label, 2, 0, 1, 4)
+
+        ml_group.setLayout(ml_layout)
+        ai_config_layout.addWidget(ml_group)
+
+        # === AI交易统计 ===
+        ai_stats_group = QGroupBox("AI交易统计")
+        ai_stats_layout = QGridLayout()
+        ai_stats_layout.setContentsMargins(10, 10, 10, 10)
+        ai_stats_layout.setHorizontalSpacing(10)
+        ai_stats_layout.setVerticalSpacing(10)
+
+        ai_stats_layout.addWidget(QLabel("AI交易次数:"), 0, 0)
+        self.ai_trades_label = QLabel("0")
+        ai_stats_layout.addWidget(self.ai_trades_label, 0, 1)
+
+        ai_stats_layout.addWidget(QLabel("AI盈利(USDT):"), 0, 2)
+        self.ai_profit_label = QLabel("0.00")
+        ai_stats_layout.addWidget(self.ai_profit_label, 0, 3)
+
+        ai_stats_layout.addWidget(QLabel("AI胜率:"), 1, 0)
+        self.ai_winrate_label = QLabel("0.00%")
+        ai_stats_layout.addWidget(self.ai_winrate_label, 1, 1)
+
+        ai_stats_layout.addWidget(QLabel("AI准确率:"), 1, 2)
+        self.ai_accuracy_label = QLabel("0.00%")
+        ai_stats_layout.addWidget(self.ai_accuracy_label, 1, 3)
+
+        ai_stats_group.setLayout(ai_stats_layout)
+        ai_config_layout.addWidget(ai_stats_group)
+
+        # === 量子态策略页面 ===
+        self.quantum_page = QWidget()
+        self.tab_widget.addTab(self.quantum_page, "量子态策略")
+        quantum_layout = QVBoxLayout(self.quantum_page)
+        quantum_layout.setSpacing(10)
+        quantum_layout.setContentsMargins(5, 5, 5, 5)
+
+        # === 量子态策略控制 ===
+        quantum_control_group = QGroupBox("量子态策略控制")
+        quantum_control_layout = QGridLayout()
+        quantum_control_layout.setContentsMargins(10, 10, 10, 10)
+        quantum_control_layout.setHorizontalSpacing(10)
+        quantum_control_layout.setVerticalSpacing(10)
+
+        quantum_control_layout.addWidget(QLabel("顶部开空策略:"), 0, 0)
+        self.enable_top_short = QCheckBox("启用顶部开空")
+        self.enable_top_short.setChecked(True)
+        self.enable_top_short.setToolTip("在大阳线顶部区域开空单")
+        quantum_control_layout.addWidget(self.enable_top_short, 0, 1)
+
+        quantum_control_layout.addWidget(QLabel("底部开多策略:"), 1, 0)
+        self.enable_bottom_long = QCheckBox("启用底部开多")
+        self.enable_bottom_long.setChecked(True)
+        self.enable_bottom_long.setToolTip("在大阴线底部区域开多单")
+        quantum_control_layout.addWidget(self.enable_bottom_long, 1, 1)
+
+        quantum_control_layout.addWidget(QLabel("AI预测策略:"), 2, 0)
+        self.enable_ai_prediction = QCheckBox("启用AI预测")
+        self.enable_ai_prediction.setChecked(True)
+        self.enable_ai_prediction.setToolTip("使用AI模型预测大K线提前挂单")
+        quantum_control_layout.addWidget(self.enable_ai_prediction, 2, 1)
+
+        quantum_control_layout.addWidget(QLabel("涨跌幅阈值(%):"), 3, 0)
+        self.price_change_threshold = QLineEdit("5.0")
+        self.price_change_threshold.setMaximumWidth(80)
+        self.price_change_threshold.setToolTip("触发大K线检测的涨跌幅阈值")
+        quantum_control_layout.addWidget(self.price_change_threshold, 3, 1)
+
+        quantum_control_layout.addWidget(QLabel("最大插针比例:"), 4, 0)
+        self.max_shadow_ratio = QLineEdit("0.5")
+        self.max_shadow_ratio.setMaximumWidth(80)
+        self.max_shadow_ratio.setToolTip("允许的最大影线比例")
+        quantum_control_layout.addWidget(self.max_shadow_ratio, 4, 1)
+
+        quantum_control_layout.addWidget(QLabel("AI预测阈值:"), 5, 0)
+        self.ai_prediction_threshold = QLineEdit("0.7")
+        self.ai_prediction_threshold.setMaximumWidth(80)
+        self.ai_prediction_threshold.setToolTip("AI预测概率阈值")
+        quantum_control_layout.addWidget(self.ai_prediction_threshold, 5, 1)
+
+        quantum_control_layout.addWidget(QLabel("成交量异常倍数:"), 6, 0)
+        self.volume_multiplier = QLineEdit("3.0")
+        self.volume_multiplier.setMaximumWidth(80)
+        self.volume_multiplier.setToolTip("成交量异常倍数")
+        quantum_control_layout.addWidget(self.volume_multiplier, 6, 1)
+
+        quantum_control_layout.addWidget(QLabel("动量指标阈值:"), 7, 0)
+        self.momentum_threshold = QLineEdit("0.02")
+        self.momentum_threshold.setMaximumWidth(80)
+        self.momentum_threshold.setToolTip("动量指标阈值")
+        quantum_control_layout.addWidget(self.momentum_threshold, 7, 1)
+
+        quantum_control_group.setLayout(quantum_control_layout)
+        quantum_layout.addWidget(quantum_control_group)
+
+        # === 模型管理 ===
+        model_group = QGroupBox("模型管理")
+        model_layout = QGridLayout()
+        model_layout.setContentsMargins(10, 10, 10, 10)
+        model_layout.setHorizontalSpacing(10)
+        model_layout.setVerticalSpacing(10)
+
+        model_layout.addWidget(QLabel("模型类型:"), 0, 0)
+        self.model_type_combo = QComboBox()
+        self.model_type_combo.addItems(["LightGBM", "XGBoost", "LSTM"])
+        self.model_type_combo.setCurrentIndex(0)
+        self.model_type_combo.setMaximumWidth(120)
+        self.model_type_combo.setToolTip("选择大K线预测模型类型")
+        model_layout.addWidget(self.model_type_combo, 0, 1)
+
+        self.load_model_btn = QPushButton("加载模型")
+        self.load_model_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2196F3;
+                color: white;
+                border-radius: 5px;
+                padding: 5px;
+            }
+            QPushButton:hover {
+                background-color: #0b7dda;
+            }
+        """)
+        self.load_model_btn.clicked.connect(self.load_quantum_model)
+        model_layout.addWidget(self.load_model_btn, 1, 0, 1, 2)
+
+        self.model_status_label = QLabel("模型状态: 未加载")
+        model_layout.addWidget(self.model_status_label, 2, 0, 1, 2)
+
+        model_group.setLayout(model_layout)
+        quantum_layout.addWidget(model_group)
+
+        # === 趋势分析 ===
+        trend_group = QGroupBox("趋势分析")
+        trend_layout = QGridLayout()
+        trend_layout.setContentsMargins(10, 10, 10, 10)
+        trend_layout.setHorizontalSpacing(10)
+        trend_layout.setVerticalSpacing(10)
+
+        trend_layout.addWidget(QLabel("MACD:"), 0, 0)
+        self.macd_label = QLabel("--")
+        trend_layout.addWidget(self.macd_label, 0, 1)
+
+        trend_layout.addWidget(QLabel("RSI:"), 1, 0)
+        self.rsi_label = QLabel("--")
+        trend_layout.addWidget(self.rsi_label, 1, 1)
+
+        trend_layout.addWidget(QLabel("动量:"), 2, 0)
+        self.momentum_label = QLabel("--")
+        trend_layout.addWidget(self.momentum_label, 2, 1)
+
+        trend_layout.addWidget(QLabel("成交量:"), 3, 0)
+        self.volume_label = QLabel("--")
+        trend_layout.addWidget(self.volume_label, 3, 1)
+
+        trend_group.setLayout(trend_layout)
+        quantum_layout.addWidget(trend_group)
+
+        # 状态面板
+        status_group = QGroupBox("策略状态")
+        status_layout = QVBoxLayout()
+        self.strategy_status = QLabel("量子态策略引擎: 待机")
+        status_layout.addWidget(self.strategy_status)
+        status_group.setLayout(status_layout)
+        quantum_layout.addWidget(status_group)
+
+        quantum_layout.addStretch()
+
+        # 信号连接
+        self.log_signal = LogSignal()
+        self.log_signal.log_signal.connect(self.text_log.append)
+        self.position_signal = PositionSignal()
+        self.position_signal.update_signal.connect(self.position_label.setText)
+        self.progress_signal = ProgressSignal()
+        self.progress_signal.update_signal.connect(self.update_progress)
+        self.start_btn.clicked.connect(self.start_strategy)
+        self.stop_btn.clicked.connect(self.stop_strategy)
+
+        # 初始化变量
+        self.monitoring = False
+        self.last_action = {}
+        self.open_symbols = set()
+        self.position_count = 0
+        self.max_positions = 0
+        self.last_candidate_report_short = {}
+        self.last_candidate_report_long = {}
+        self.position_lock = threading.Lock()
+        self.symbol_processing = set()
+        self.last_price_check = time.time()
+        self._dragging = False
+        self._is_maximized = False
+        self.session_report = ""  # 存储会话报告
+
+        # 加载历史交易数据
+        self.load_trade_history()
+
+        # 尝试加载模型
+        self.trading_model.set_progress_signal(self.progress_signal)
+        self.load_ml_model()
+
+        # 设置Tooltip显示延迟
+        QToolTip.setFont(QFont("Microsoft YaHei", 10))
+        QToolTip.setPalette(QPalette(QColor(30, 30, 30), QColor(200, 200, 200)))
+
+        # 添加定时器更新市场趋势
+        self.trend_timer = QTimer(self)
+        self.trend_timer.timeout.connect(self.update_market_trend)
+        self.trend_timer.start(300000)  # 5分钟更新一次
+        self.update_market_trend()  # 立即更新一次
+
+    def load_quantum_model(self):
+        """加载量子态策略模型（带自动下载）"""
+        model_type = self.model_type_combo.currentText()
+        model_path = f"{model_type}_bigkline_model.pkl"
+
+        # 如果模型不存在，尝试下载
+        if not os.path.exists(model_path):
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#FFB560'>⚠️ 模型文件不存在，尝试下载...</span>"
+            )
+            try:
+                # 这里添加模型下载逻辑
+                self.download_default_model(model_type)
+            except Exception as e:
+                self.model_status_label.setText(f"模型状态: 加载失败")
+                self.log_signal.log_signal.emit(
+                    f"<span style='color:#FF69B4'>❌ 模型下载失败: {e}</span>"
+                )
+                return False
+
+        if self.quantum_engine.load_model(model_type):
+            self.model_status_label.setText(f"模型状态: {model_type}已加载")
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#00FFAA'>✅ {model_type}模型加载成功</span>"
+            )
+            return True
+        else:
+            self.model_status_label.setText(f"模型状态: 加载失败")
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#FF69B4'>❌ {model_type}模型加载失败</span>"
+            )
+            return False
+
+
+
+    # === 优化训练模型方法 ===
+    def train_ml_model(self):
+        """训练机器学习模型"""
+        self.log_signal.log_signal.emit("<span style='color:#29FFE7'>⏳ 开始训练模型，请稍候...</span>")
+        # 更新模型状态为"训练中"
+        self.update_model_status("训练中")
+
+        # 在独立线程中训练
+        def training_task():
+            success, message = self.trading_model.train_model()
+            color = "#00FFAA" if success else "#FF69B4"
+            self.log_signal.log_signal.emit(f"<span style='color:{color}'>{message}</span>")
+
+            if success:
+                # 更新模型状态和准确率
+                self.update_model_status("已训练", self.trading_model.accuracy)
+                # 更新预测标签
+                self.prediction_label.setText(f"最新预测: --")
+
+        threading.Thread(target=training_task, daemon=True).start()
+
+    def calculate_market_trend(self):
+        """计算市场整体趋势"""
+        try:
+            # 获取主要交易对的K线数据
+            major_symbols = ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT']
+            bullish_count = 0
+            bearish_count = 0
+
+            for symbol in major_symbols:
+                # 获取最近5根4小时K线
+                klines = get_recent_kline(symbol, "4h", 5)
+                if len(klines) < 5:
+                    continue
+
+                # 计算最近3根K线的趋势
+                recent_up = 0
+                for i in range(1, 4):
+                    close = float(klines[-i][4])
+                    prev_close = float(klines[-i - 1][4])
+                    if close > prev_close:
+                        recent_up += 1
+
+                # 判断趋势
+                if recent_up >= 2:  # 多头趋势
+                    bullish_count += 1
+                else:  # 空头趋势
+                    bearish_count += 1
+
+            # 确定整体趋势
+            if bullish_count > bearish_count and bullish_count >= 3:
+                return 1  # 多头趋势
+            elif bearish_count > bullish_count and bearish_count >= 3:
+                return -1  # 空头趋势
+            return 0  # 中性
+
+        except Exception as e:
+            print(f"计算市场趋势失败: {e}")
+            return 0
+
+    def update_market_trend(self):
+        """更新市场趋势指示灯"""
+        trend = self.calculate_market_trend()
+        self.trend_indicator.set_trend(trend)
+
+        # 可选：记录趋势变化
+        trend_text = {1: "多头", -1: "空头", 0: "中性"}[trend]
+        self.log_signal.log_signal.emit(
+            f"<span style='color:#29FFE7'>📊 市场趋势更新: {trend_text}</span>"
+        )
+
+    def load_ml_model(self):
+        """加载机器学习模型"""
+        if self.trading_model.load_model():
+            # 更新模型状态和准确率
+            self.update_model_status("已加载", self.trading_model.accuracy)
+            self.log_signal.log_signal.emit("<span style='color:#00FFAA'>✅ 模型加载成功</span>")
+        else:
+            self.update_model_status("未加载")
+            self.log_signal.log_signal.emit("<span style='color:#FF69B4'>❌ 模型加载失败</span>")
+
+    def save_ml_model(self):
+        """保存机器学习模型"""
+        if self.trading_model.save_model():
+            self.log_signal.log_signal.emit("<span style='color:#00FFAA'>✅ 模型保存成功</span>")
+        else:
+            self.log_signal.log_signal.emit("<span style='color:#FF69B4'>❌ 模型保存失败</span>")
+
+    def load_trade_history(self):
+        """加载历史交易数据"""
+        try:
+            with open('trade_history.json', 'r') as f:
+                data = json.load(f)
+                self.trade_history = data.get('trade_history', [])
+                self.total_trades = data.get('total_trades', 0)
+                self.wins = data.get('wins', 0)
+                self.pnl_sum = data.get('pnl_sum', 0.0)
+                self.last_trade_time = data.get('last_trade_time', "--")
+                self.ai_trades = data.get('ai_trades', 0)
+                self.ai_profit = data.get('ai_profit', 0.0)
+                self.ai_win_rate = data.get('ai_win_rate', 0.0)
+
+                # 更新UI
+                self.update_profit_stats(0)
+                self.update_ai_stats(0, True)
+        except FileNotFoundError:
+            # 文件不存在是正常情况
+            pass
+        except Exception as e:
+            print(f"加载交易历史失败: {e}")
+
+    def update_model_status(self, status, accuracy=0.0):
+        """更新模型状态显示"""
+        self.model_status_label.setText(f"模型状态: {status}")
+        if accuracy > 0:
+            self.model_accuracy_label.setText(f"准确率: {accuracy:.2%}")
+        else:
+            self.model_accuracy_label.setText("准确率: --")
+
+    def save_trade_history(self):
+        """保存交易历史数据"""
+        try:
+            data = {
+                'trade_history': self.trade_history,
+                'total_trades': self.total_trades,
+                'wins': self.wins,
+                'pnl_sum': self.pnl_sum,
+                'last_trade_time': self.last_trade_time,
+                'ai_trades': self.ai_trades,
+                'ai_profit': self.ai_profit,
+                'ai_win_rate': self.ai_win_rate
+            }
+            with open('trade_history.json', 'w') as f:
+                json.dump(data, f)
+        except Exception as e:
+            print(f"保存交易历史失败: {e}")
+
+    def clear_trade_history(self):
+        """清除交易历史数据"""
+        # 清除内存中的数据
+        self.trade_history = []
+        self.total_trades = 0
+        self.wins = 0
+        self.pnl_sum = 0.0
+        self.last_trade_time = "--"
+        self.ai_trades = 0
+        self.ai_profit = 0.0
+        self.ai_win_rate = 0.0
+
+        # 清除文件中的数据
+        try:
+            with open('trade_history.json', 'w') as f:
+                json.dump({}, f)
+        except:
+            pass
+
+        # 更新UI
+        self.update_profit_stats(0)
+        self.update_ai_stats(0, True)
+        self.log_signal.log_signal.emit("<span style='color:#FF69B4'>已清除所有历史交易数据</span>")
+
+    def clear_trade_history_with_confirmation(self):
+        """带确认的清除历史数据"""
+        reply = QMessageBox.question(self, '确认清除',
+                                     '确定要清除所有历史交易数据吗？此操作不可恢复！',
+                                     QMessageBox.Yes | QMessageBox.No,
+                                     QMessageBox.No)
+
+        if reply == QMessageBox.Yes:
+            self.clear_trade_history()
+
+    def toggleMaximized(self):
+        if self._is_maximized:
+            self.showNormal()
+            self.maximize_btn.setText("□")
+            self._is_maximized = False
+        else:
+            self.showMaximized()
+            self.maximize_btn.setText("❐")
+            self._is_maximized = True
+
+    def load_real_positions(self):
+        """从交易所加载实际持仓"""
+        try:
+            positions = client.futures_account()['positions']
+            for pos in positions:
+                if float(pos['positionAmt']) != 0:
+                    symbol = pos['symbol']
+                    self.open_symbols.add(symbol)
+                    self.position_count += 1
+                    is_long = float(pos['positionAmt']) > 0
+                    self.last_action[symbol] = {
+                        'opened': True,
+                        'qty': abs(float(pos['positionAmt'])),
+                        'entry_price': float(pos['entryPrice']),
+                        'open_time': time.time(),
+                        'is_long': is_long,
+                        'strategy': '交易所持仓'
+                    }
+            self.update_position_label()
+        except Exception as e:
+            print(f"加载实际持仓失败: {e}")
+
+
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._drag_pos = event.globalPos() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._dragging and event.buttons() == Qt.LeftButton:
+            self.move(event.globalPos() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = False
+
+    def eventFilter(self, obj, event):
+        if event.type() == event.Type.MouseMove:
+            pos = event.pos()
+            if self.width() - 20 < pos.x() < self.width() and self.height() - 20 < pos.y() < self.height():
+                self.setCursor(Qt.SizeFDiagCursor)
+            else:
+                self.setCursor(Qt.ArrowCursor)
+
+        elif event.type() == event.Type.MouseButtonPress:
+            pos = event.pos()
+            if self.width() - 20 < pos.x() < self.width() and self.height() - 20 < pos.y() < self.height():
+                self._resizing = True
+                self._resize_start_pos = event.globalPos()
+                self._resize_start_size = self.size()
+                return True
+        elif event.type() == event.Type.MouseMove and self._resizing:
+            diff = event.globalPos() - self._resize_start_pos
+            new_width = self._resize_start_size.width() + diff.x()
+            new_height = self._resize_start_size.height() + diff.y()
+            self.resize(new_width, new_height)
+            return True
+
+        elif event.type() == event.Type.MouseButtonRelease:
+            self._resizing = False
+
+        elif event.type() == event.Type.MouseMove and self._resizing:
+            diff = event.globalPos() - self._resize_start_pos
+            new_width = self._resize_start_size.width() + diff.x()
+            new_height = self._resize_start_size.height() + diff.y()
+            self.resize(new_width, new_height)
+            return True
+
+        return super().eventFilter(obj, event)
+
+    def open_url(self, url):
+        QDesktopServices.openUrl(url)
+
+    def update_progress(self, current, total, candidates, message):
+        """更新进度条"""
+        self.progress_label.setText(f"扫描币种: {current}/{total} | 候选币种: {candidates}")
+        percent = int(current / total * 100) if total > 0 else 0
+        self.progress_percent_label.setText(f"扫描进度: {percent}%")
+        self.progress_bar.setValue(percent)
+
+        # 显示额外消息
+        if message:
+            self.text_log.append(f"<span style='color:#29FFE7'>{message}</span>")
+
+    def get_price_with_retry(self, symbol, max_retries=3):
+        """带重试的价格获取"""
+        for i in range(max_retries):
+            try:
+                rate_limiter.wait()
+                data = client.futures_mark_price(symbol=symbol)
+                return float(data['markPrice'])
+            except Exception as e:
+                if i < max_retries - 1:
+                    time.sleep(2 ** i)
+                    continue
+                self.log_signal.log_signal.emit(
+                    f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} {symbol} 价格获取失败: {str(e)[:200]}</span>"
+                )
+                return None
+        return None
+
+    def emergency_close(self, symbol):
+        """紧急平仓"""
+        with self.position_lock:
+            if symbol in self.last_action and self.last_action[symbol].get('opened'):
+                is_long = self.last_action[symbol].get('is_long', False)
+                qty = self.last_action[symbol]['qty']
+                entry_price = self.last_action[symbol]['entry_price']
+                self.log_signal.log_signal.emit(
+                    f"<span style='color:#FF69B4'>🚨 {datetime.now().strftime('%H:%M:%S')} {symbol} 触发紧急平仓</span>"
+                )
+                self.close_position(symbol=symbol, reason="紧急平仓", condition="", is_long=is_long)
+
+    # === 修复ROI监控逻辑 ===
+    def monitor_roi(self, symbol, entry_price, qty, is_long):
+        """监控 ROI 止盈止损，使用未扣除手续费的浮动盈亏率（匹配币安显示）"""
+        try:
+            take_profit = float(self.take_roi_edit.text() or "10")
+            stop_loss = float(self.stop_roi_edit.text() or "3")
+            margin = (entry_price * qty) / self.lev
+
+            while self.monitoring and symbol in self.last_action and self.last_action[symbol].get('opened', False):
+                try:
+                    enable_take_roi = self.check_roi_takeprofit.isChecked()
+                    enable_stop_roi = self.check_roi_stoploss.isChecked()
+
+                    current_mark_price = get_mark_price_multi(symbol)
+                    if current_mark_price is None:
+                        time.sleep(0.1)
+                        continue
+
+                    # 计算浮动盈亏（未扣除手续费）
+                    if not is_long:  # 空单
+                        profit = (entry_price - current_mark_price) * qty
+                    else:  # 多单
+                        profit = (current_mark_price - entry_price) * qty
+
+                    # 计算浮动盈亏率（与币安页面显示一致）
+                    roi = (profit / margin * 100) if margin > 0 else 0
+
+                    # ROI止盈监控
+                    if enable_take_roi and roi >= take_profit:
+                        hold_seconds = time.time() - self.last_action[symbol]['open_time']
+                        minutes, seconds = divmod(int(hold_seconds), 60)
+                        condition = f"(浮动ROI: {roi:.2f}% ≥ {take_profit}%, 持仓: {minutes}m{seconds}s)"
+                        self.log_signal.log_signal.emit(
+                            f"<span style='color:#00FF00'>📈 {datetime.now().strftime('%H:%M:%S')} {symbol} 达到浮动ROI止盈{condition}</span>"
+                        )
+                        self.close_position(symbol, "ROI止盈", condition, is_long,
+                                            strategy=self.last_action[symbol].get('strategy', ''))
+                        return
+
+                    # ROI止损监控
+                    if enable_stop_roi and roi <= -stop_loss:
+                        hold_seconds = time.time() - self.last_action[symbol]['open_time']
+                        minutes, seconds = divmod(int(hold_seconds), 60)
+                        condition = f"(浮动ROI: {roi:.2f}% ≤ -{stop_loss}%, 持仓: {minutes}m{seconds}s)"
+                        self.log_signal.log_signal.emit(
+                            f"<span style='color:#FF0000'>📉 {datetime.now().strftime('%H:%M:%S')} {symbol} 达到浮动ROI止损{condition}</span>"
+                        )
+                        self.close_position(symbol, "ROI止损", condition, is_long,
+                                            strategy=self.last_action[symbol].get('strategy', ''))
+                        return
+
+                    time.sleep(0.1)  # 提高监控频率到0.1秒
+                except Exception as e:
+                    self.log_signal.log_signal.emit(
+                        f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} {symbol} ROI监控异常: {str(e)[:200]}</span>"
+                    )
+                    time.sleep(1)
+        except Exception as e:
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} {symbol} ROI监控线程异常终止: {e}</span>"
+            )
+
+    def monitor_takeprofit(self, symbol, entry_price, kline_start_time, qty, is_long=False):
+        """监控K线止盈（修复版）"""
+        try:
+            take_profit_count = max(1, min(30, int(self.takeprofit_edit.text() or "1")))
+            takeprofit_advance = max(0, int(self.takeprofit_advance_edit.text() or "10"))
+            interval = self.kline_combo.currentText()
+            interval_seconds = kline_interval_to_seconds(interval)
+
+            # 计算目标时间
+            target_time = kline_start_time + (interval_seconds * take_profit_count) - takeprofit_advance
+
+            # 等待直到目标时间
+            while time.time() < target_time and self.monitoring:
+                time.sleep(0.1)
+
+            if not self.monitoring:
+                return
+
+            # 删除K线周期检查逻辑
+            hold_seconds = time.time() - self.last_action[symbol]['open_time']
+            minutes, seconds = divmod(int(hold_seconds), 60)
+            condition = f"(K线数:{take_profit_count},提前:{takeprofit_advance}秒,持仓:{minutes}分{seconds}秒)"
+            self.close_position(symbol, "K线止盈", condition, is_long,
+                                strategy=self.last_action[symbol].get('strategy', ''))
+        except Exception as e:
+            self.log_signal.log_signal.emit(f"<span style='color:#FF69B4'>❌ {symbol} K线止盈监控异常: {e}</span>")
+
+    def monitor_stoploss(self, symbol, entry_price, kline_start_time, qty, is_long=False):
+        """监控K线止损（修复版）"""
+        try:
+            # 获取用户自定义参数
+            stop_loss_count = max(1, min(30, int(self.stoploss_edit.text() or "1")))
+            stoploss_advance = max(0, int(self.stoploss_advance_edit.text() or "10"))
+            interval = self.kline_combo.currentText()
+            interval_seconds = kline_interval_to_seconds(interval)
+
+            # 计算目标时间（开仓K线开始时间 + 周期秒数 * 止损K线数量 - 提前秒数）
+            target_time = kline_start_time + (interval_seconds * stop_loss_count) - stoploss_advance
+
+            # 等待直到目标时间
+            while time.time() < target_time and self.monitoring:
+                time.sleep(0.1)
+
+            if not self.monitoring:
+                return
+
+            # 删除K线周期检查逻辑（这是问题的根源）
+            # 直接执行止损操作
+            hold_seconds = time.time() - self.last_action[symbol]['open_time']
+            minutes, seconds = divmod(int(hold_seconds), 60)
+            condition = f"(K线数:{stop_loss_count},提前:{stoploss_advance}秒,持仓:{minutes}分{seconds}秒)"
+            self.close_position(symbol, "K线止损", condition, is_long,
+                                strategy=self.last_action[symbol].get('strategy', ''))
+        except Exception as e:
+            self.log_signal.log_signal.emit(f"<span style='color:#FF69B4'>❌ {symbol} K线止损监控异常: {e}</span>")
+
+    def close_position(self, symbol, reason, condition="", is_long=False, strategy=""):
+        """关闭持仓"""
+        with self.position_lock:
+            if symbol not in self.last_action or not self.last_action[symbol].get('opened', False):
+                self.log_signal.log_signal.emit(
+                    f"<span style='color:#FF69B4'>⚠️ {datetime.now().strftime('%H:%M:%S')} {symbol} 持仓不存在或已关闭，无法平仓</span>"
+                )
+                return False, 0
+            pos_info = self.last_action[symbol]
+            try:
+                if is_long:
+                    order, net_profit = close_long(
+                        symbol, pos_info['qty'], pos_info['entry_price'],
+                        reason, condition, logger=self, strategy=strategy
+                    )
+                else:
+                    order, net_profit = close_short(
+                        symbol, pos_info['qty'], pos_info['entry_price'],
+                        reason, condition, logger=self, strategy=strategy
+                    )
+                if order:
+                    self.log_signal.log_signal.emit(
+                        f"<span style='color:#00FFAA'>✅ {datetime.now().strftime('%H:%M:%S')} {symbol} 平仓成功</span>"
+                    )
+                    self.last_action[symbol]['opened'] = False
+                    self.position_count -= 1
+                    stop_roi = self.stop_roi_edit.text() or "3"
+                    take_roi = self.take_roi_edit.text() or "10"
+                    stop_kline = self.stoploss_edit.text() or "1"
+                    take_kline = self.takeprofit_edit.text() or "1"
+                    self.position_signal.update_signal.emit(
+                        f"当前持仓: {self.position_count}/{self.max_positions} | " 
+                        f"ROI止盈:{take_roi}% | ROI止损:{stop_roi}% | K线止盈:{take_kline} | K线止损:{stop_kline}"
+                    )
+                    self.open_symbols.discard(symbol)
+                    self.symbol_processing.discard(symbol)
+
+                    # 更新收益统计
+                    self.update_profit_stats(net_profit)
+
+                    # 如果是AI交易，更新AI统计
+                    if "AI" in strategy:
+                        self.update_ai_stats(net_profit)
+
+                    # 记录交易
+                    trade_record = {
+                        'symbol': symbol,
+                        'direction': 'LONG' if is_long else 'SHORT',
+                        'qty': pos_info['qty'],
+                        'entry_price': pos_info['entry_price'],
+                        'exit_price': get_mark_price_multi(symbol),
+                        'profit': net_profit,
+                        'reason': reason,
+                        'condition': condition,
+                        'strategy': strategy,
+                        'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    }
+
+                    self.session_trades.append(trade_record)
+                    self.trade_history.append(trade_record)
+
+                    # 保存历史数据
+                    self.save_trade_history()
+
+                    return True, net_profit
+                return False, 0
+            except Exception as e:
+                err = f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} {symbol} 平仓失败: {e}</span>"
+                if logger:
+                    logger.log_signal.log_signal.emit(err)
+                print(err)
+                return False, 0
+
+    def update_profit_stats(self, net_profit):
+        """更新收益统计数据"""
+        # 更新交易统计数据
+        self.total_trades += 1
+        self.pnl_sum += net_profit
+        if net_profit >= 0:
+            self.wins += 1
+        self.last_trade_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # 计算胜率
+        winrate = (self.wins / self.total_trades * 100) if self.total_trades > 0 else 0
+
+        # 更新UI
+        self.pnl_label.setText(f"当前浮动盈亏：{self.pnl_sum:.2f} USDT")
+        self.winrate_label.setText(f"胜率：{winrate:.2f}%")
+        self.total_label.setText(f"总交易次数：{self.total_trades}")
+        self.last_time_label.setText(f"上次平仓：{self.last_trade_time}")
+
+        # 更新周期收益
+        self.update_periodic_pnl()
+
+        # 日志记录
+        self.log_signal.log_signal.emit(
+            f"<span style='color:#00FFAA'>📊 {datetime.now().strftime('%H:%M:%S')} 收益更新: " 
+            f"总盈亏: {self.pnl_sum:.2f} USDT | 胜率: {winrate:.2f}% | 总交易: {self.total_trades} | " 
+            f"上次平仓: {self.last_trade_time}</span>"
+        )
+
+    def update_ai_stats(self, net_profit, reset=False):
+        """更新AI交易统计数据"""
+        if reset:
+            self.ai_trades = 0
+            self.ai_profit = 0.0
+            self.ai_win_rate = 0.0
+        else:
+            self.ai_trades += 1
+            self.ai_profit += net_profit
+            if net_profit >= 0:
+                wins = self.ai_profit > 0
+                self.ai_win_rate = (wins / self.ai_trades * 100) if self.ai_trades > 0 else 0
+
+        # 更新UI
+        self.ai_trades_label.setText(str(self.ai_trades))
+        self.ai_profit_label.setText(f"{self.ai_profit:.2f}")
+        self.ai_winrate_label.setText(f"{self.ai_win_rate:.2f}%")
+
+        # 如果有模型，显示模型准确率
+        if self.trading_model.model_loaded:
+            self.ai_accuracy_label.setText(f"{self.trading_model.accuracy:.2%}")
+
+    def update_periodic_pnl(self):
+        """更新周期收益统计数据"""
+        if not self.trade_history:
+            return
+
+        selected_period = self.period_combo.currentText()
+
+        # 根据选择的周期计算时间范围
+        now = datetime.now()
+        if selected_period == "1小时":
+            period_start = now - timedelta(hours=1)
+        elif selected_period == "4小时":
+            period_start = now - timedelta(hours=4)
+        elif selected_period == "1天":
+            period_start = now - timedelta(days=1)
+        elif selected_period == "3天":
+            period_start = now - timedelta(days=3)
+        elif selected_period == "1周":
+            period_start = now - timedelta(weeks=1)
+        else:  # "1月"
+            period_start = now - timedelta(days=30)
+
+        # 筛选该周期内的交易
+        period_trades = [trade for trade in self.trade_history
+                         if datetime.strptime(trade['timestamp'], "%Y-%m-%d %H:%M:%S") >= period_start]
+
+        # 计算周期盈亏和胜率
+        period_pnl = sum(trade['profit'] for trade in period_trades)
+        period_wins = sum(1 for trade in period_trades if trade['profit'] > 0)
+        period_total = len(period_trades)
+        period_winrate = (period_wins / period_total * 100) if period_total > 0 else 0
+
+        # 更新UI
+        self.period_pnl_label.setText(f"{selected_period}盈亏：{period_pnl:.2f} USDT")
+        self.period_winrate_label.setText(f"{selected_period}胜率：{period_winrate:.2f}%")
+
+    def generate_session_report(self):
+        """生成当前会话的交易报告"""
+        if not self.session_trades:
+            return "无交易记录"
+
+        # 计算统计数据
+        total_trades = len(self.session_trades)
+        long_count = sum(1 for t in self.session_trades if t['direction'] == 'LONG')
+        short_count = total_trades - long_count
+        win_count = sum(1 for t in self.session_trades if t['profit'] > 0)
+        win_rate = (win_count / total_trades) * 100 if total_trades else 0
+        total_profit = sum(t['profit'] for t in self.session_trades)
+        best_trade = max(t['profit'] for t in self.session_trades) if total_trades else 0
+        worst_trade = min(t['profit'] for t in self.session_trades) if total_trades else 0
+
+        # 按策略类型统计
+        strategy_stats = {}
+        for trade in self.session_trades:
+            strategy = trade.get('strategy', '未知')
+            strategy_stats.setdefault(strategy, {'count': 0, 'profit': 0, 'wins': 0})
+            strategy_stats[strategy]['count'] += 1
+            strategy_stats[strategy]['profit'] += trade['profit']
+            if trade['profit'] > 0:
+                strategy_stats[strategy]['wins'] += 1
+
+        strategy_text = '\n'.join(
+            [f"{name}: {stat['count']}单, 盈利{stat['profit']:.2f} USDT, 胜率{stat['wins'] / stat['count'] * 100:.1f}%"
+             for name, stat in strategy_stats.items()])
+
+        report = (
+            f"📊 策略运行报告 [{self.session_start_time.strftime('%Y-%m-%d %H:%M')} - {datetime.now().strftime('%Y-%m-%d %H:%M')}]\n"
+            f"⏱️ 持续时间: {str(datetime.now() - self.session_start_time).split('.')[0]}\n"
+            f"🔢 总交易: {total_trades}单 | 多单: {long_count} | 空单: {short_count}\n"
+            f"✅ 胜率: {win_rate:.2f}% | 💰 总盈亏: {total_profit:.2f} USDT\n"
+            f"🏆 最佳单: {best_trade:.2f} USDT | 💸 最差单: {worst_trade:.2f} USDT\n"
+            "🔧 策略统计:\n" + strategy_text
+        )
+        return report
+
+    def start_strategy(self):
+        """启动交易策略"""
+        if self.monitoring:
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#FFB560'>⚠️ {datetime.now().strftime('%H:%M:%S')} 策略已在运行中</span>"
+            )
+            return
+        try:
+            # 初始化会话数据
+            self.session_start_time = datetime.now()
+            self.session_trades = []
+
+            # 显示上次会话报告
+            if hasattr(self, 'session_report') and self.session_report:
+                self.log_signal.log_signal.emit(
+                    f"<span style='color:#29FFE7'>📊 上次策略运行报告:\n{self.session_report}</span>"
+                )
+                # 发送到Telegram
+                send_telegram_message(f"📊 上次策略运行报告:\n{self.session_report}")
+
+            self.money = float(self.money_edit.text() or "2")
+            self.lev = int(self.leverage_edit.text() or "5")
+            self.max_positions = int(self.max_positions_edit.text() or "2")  # 支持自定义（如10）
+            if self.money * self.lev < 5:
+                self.log_signal.log_signal.emit(
+                    f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 参数错误: 买入金额({self.money})x{self.lev}倍 = {self.money * self.lev} USDT，小于最低5 USDT要求</span>"
+                )
+                return
+            self.position_count = 0
+            stop_roi = self.stop_roi_edit.text() or "3"
+            take_roi = self.take_roi_edit.text() or "10"
+            stop_kline = self.stoploss_edit.text() or "1"
+            take_kline = self.takeprofit_edit.text() or "1"
+            self.position_signal.update_signal.emit(
+                f"当前持仓: {self.position_count}/{self.max_positions} | " 
+                f"ROI止盈:{take_roi}% | ROI止损:{stop_roi}% | K线止盈:{take_kline} | K线止损:{stop_kline}"
+            )
+            self.last_candidate_report_short = {}
+            self.last_candidate_report_long = {}
+            self.last_price_check = time.time()
+            mode = self.mode_group.checkedId()
+            mode_text = {1: "连阳做空模式", 2: "连阴做多模式", 3: "阴阳同时模式"}.get(mode, "未知模式")
+            sltp_mode = self.sltp_mode_group.checkedId()
+            sltp_mode_text = {1: "ROI模式", 2: "K线数模式", 3: "双模式"}.get(sltp_mode, "未知模式")
+
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#FFB560'>💡 {datetime.now().strftime('%H:%M:%S')} 策略启动: {self.money}USDT × {self.lev}倍 | " 
+                f"最大持仓:{self.max_positions} | 交易模式:{mode_text} | 止盈止损模式:{sltp_mode_text}</span>"
+            )
+            self.monitoring = True
+            threading.Thread(target=self.monitor_symbols, daemon=True).start()
+        except ValueError as ve:
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 参数错误: {ve}</span>"
+            )
+
+    def stop_strategy(self):
+        """停止交易策略"""
+        self.monitoring = False
+
+        # 生成并保存报告
+        self.session_report = self.generate_session_report()
+
+        # 发送到Telegram
+        send_telegram_message(self.session_report)
+
+        # 显示在日志
+        self.log_signal.log_signal.emit(
+            f"<span style='color:#FFB560'>⛔ {datetime.now().strftime('%H:%M:%S')} 已停止策略</span>"
+        )
+        self.log_signal.log_signal.emit(
+            f"<span style='color:#29FFE7'>📊 本次策略运行报告:\n{self.session_report}</span>"
+        )
+
+    def detect_fake_breakout(self, symbol, klines):
+        """检测假突破形态"""
+        try:
+            # 获取参数
+            green_count = int(self.fake_green_count.text() or "3")
+            shadow_ratio_min = float(self.shadow_ratio.text() or "2.0")
+            volume_ratio_min = float(self.volume_ratio.text() or "3.0")
+            # 检查连续阳线
+            if len(klines) < green_count + 1:
+                return False
+            # 检查前green_count根阳线
+            prev_klines = klines[-green_count - 1:-1]
+            if not all(kline_is_yang(k) for k in prev_klines):
+                return False
+            # 检查当前K线（最后一根）
+            current_k = klines[-1]
+            open_p = float(current_k[1])
+            close_p = float(current_k[4])
+            high_p = float(current_k[2])
+            low_p = float(current_k[3])
+            volume = float(current_k[5])
+            # 计算实体和上影线
+            body = abs(close_p - open_p)
+            upper_shadow = high_p - max(open_p, close_p)
+            # 上影线长度至少是实体的shadow_ratio_min倍
+            if body == 0 or upper_shadow / body < shadow_ratio_min:
+                return False
+            # 量能检查：当前量能是前green_count根K线平均量能的volume_ratio_min倍以上
+            avg_volume = sum(float(k[5]) for k in prev_klines) / len(prev_klines)
+            if volume < avg_volume * volume_ratio_min:
+                return False
+            return True
+        except Exception as e:
+            print(f"假突破检测异常: {e}")
+            return False
+
+    def detect_death_cross(self, symbol, klines):
+        """检测死亡十字形态"""
+        try:
+            confirm_bars = int(self.death_confirm_bars.text() or "2")
+            shadow_ratio_min = float(self.death_shadow_ratio.text() or "2.0")
+            if len(klines) < confirm_bars + 1:
+                return False
+            # 前一根必须是阳线
+            if not kline_is_yang(klines[-2]):
+                return False
+            # 当前K线特征：开盘价等于最高价，且下影线长（收盘价远离最低价）
+            current_k = klines[-1]
+            open_p = float(current_k[1])
+            high_p = float(current_k[2])
+            low_p = float(current_k[3])
+            close_p = float(current_k[4])
+            if open_p != high_p:
+                return False
+            # 计算下影线长度
+            lower_shadow = close_p - low_p
+            # 下影线至少是实体（开盘到收盘）的shadow_ratio_min倍
+            body = abs(close_p - open_p)
+            if body == 0 or lower_shadow / body < shadow_ratio_min:
+                return False
+            return True
+        except Exception as e:
+            print(f"死亡十字检测异常: {e}")
+            return False
+
+    def execute_quantum_strategy(self, symbol, klines):
+        """执行量子态策略"""
+        try:
+            # 更新策略状态
+            self.strategy_status.setText(f"量子态策略引擎: 分析{symbol}中")
+
+            # 大K线检测
+            is_large_kline, is_yang = self.quantum_engine.detect_large_kline(klines[-1])
+
+            if is_large_kline:
+                # 顶部开空策略
+                if is_yang and self.enable_top_short.isChecked():
+                    self.log_signal.log_signal.emit(
+                        f"<span style='color:#29FFE7'>🔭 {symbol} 检测到大阳线，执行顶部开空策略</span>"
+                    )
+                    # 开空逻辑
+                    qty = self.money * self.lev / float(klines[-1][4])
+                    order, executed_qty, entry_price = open_short(
+                        symbol, qty, self.lev, logger=self,
+                        green_count=0, avg_increase=0, strategy="量子态顶部开空"
+                    )
+                    if order and executed_qty > 0:
+                        # 更新持仓信息
+                        pass
+
+                # 底部开多策略
+                elif not is_yang and self.enable_bottom_long.isChecked():
+                    self.log_signal.log_signal.emit(
+                        f"<span style='color:#29FFE7'>🔭 {symbol} 检测到大阴线，执行底部开多策略</span>"
+                    )
+                    # 开多逻辑
+                    qty = self.money * self.lev / float(klines[-1][4])
+                    order, executed_qty, entry_price = open_long(
+                        symbol, qty, self.lev, logger=self,
+                        red_count=0, avg_decline=0, strategy="量子态底部开多"
+                    )
+                    if order and executed_qty > 0:
+                        # 更新持仓信息
+                        pass
+
+            # AI预测策略
+            if self.enable_ai_prediction.isChecked() and self.quantum_engine.model_loaded:
+                prediction_prob = self.quantum_engine.predict_big_kline(klines)
+                if prediction_prob > float(self.ai_prediction_threshold.text() or "0.7"):
+                    self.log_signal.log_signal.emit(
+                        f"<span style='color:#29FFE7'>🤖 {symbol} AI预测大K线概率: {prediction_prob:.2%}，执行埋伏策略</span>"
+                    )
+                    # 埋伏策略逻辑
+                    # ...
+
+            # 更新技术指标显示
+            self.update_technical_indicators(symbol, klines)
+
+        except Exception as e:
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#FF69B4'>❌ 量子态策略执行失败: {e}</span>"
+            )
+
+    def update_technical_indicators(self, symbol, klines):
+        """更新技术指标显示"""
+        try:
+            # 计算MACD
+            closes = [float(k[4]) for k in klines]
+            ema12 = pd.Series(closes).ewm(span=12, adjust=False).mean().iloc[-1]
+            ema26 = pd.Series(closes).ewm(span=26, adjust=False).mean().iloc[-1]
+            macd = ema12 - ema26
+
+            # 计算RSI
+            delta = pd.Series(closes).diff()
+            gain = delta.where(delta > 0, 0)
+            loss = -delta.where(delta < 0, 0)
+            avg_gain = gain.rolling(14).mean().iloc[-1]
+            avg_loss = loss.rolling(14).mean().iloc[-1]
+            rs = avg_gain / avg_loss if avg_loss != 0 else 0
+            rsi = 100 - (100 / (1 + rs))
+
+            # 计算动量
+            momentum = (closes[-1] - closes[-5]) / closes[-5] * 100
+
+            # 计算成交量变化
+            volumes = [float(k[5]) for k in klines]
+            avg_volume = np.mean(volumes[-5:-1])
+            if avg_volume != 0 and not np.isnan(avg_volume):
+                volume_change = (volumes[-1] - avg_volume) / avg_volume * 100
+            else:
+                volume_change = 0
+
+            # 更新UI
+            self.macd_label.setText(f"{macd:.4f}")
+            self.rsi_label.setText(f"{rsi:.2f}")
+            self.momentum_label.setText(f"{momentum:.2f}%")
+            self.volume_label.setText(f"{volume_change:.2f}%")
+
+        except Exception as e:
+            print(f"更新技术指标失败: {e}")
+
+    def monitor_symbols(self):
+        symbols = get_usdt_symbols()
+        if not symbols:
+            self.log_signal.log_signal.emit(
+                f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 无法获取交易对列表</span>"
+            )
+            return
+        total_symbols = len(symbols)
+        symbol_index = 0
+        while self.monitoring:
+            try:
+                mode = self.mode_group.checkedId()
+                green = int(self.green_edit.text() or "3")
+                red = int(self.red_edit.text() or "3")
+                interval = self.kline_combo.currentText()
+                allow_mixed_short = int(self.allow_mixed_short.text() or "1")
+                turn_yin = self.switch_turn_yin.isChecked()
+                turn_yin_sec = self.yin_confirm_spin.value()
+                allow_mixed_long = int(self.allow_mixed_long.text() or "1")
+                turn_yang = self.switch_turn_yang.isChecked()
+                turn_yang_sec = self.yang_confirm_spin.value()
+                if self.position_count >= self.max_positions:
+                    time.sleep(1)
+                    continue
+                candidate_symbols_short = []
+                candidate_symbols_long = []
+                candidate_count = 0
+                for symbol in symbols:
+                    if not self.monitoring:
+                        break
+
+                    if symbol in self.open_symbols:
+                        continue  # 已持仓，跳过，不记录日志
+
+                    if symbol in self.symbol_processing:
+                        continue
+
+                    symbol_index = (symbol_index + 1) % total_symbols
+                    self.progress_signal.update_signal.emit(symbol_index, total_symbols, candidate_count, "")
+                    if symbol in self.open_symbols or symbol in self.symbol_processing:
+                        continue
+                    self.symbol_processing.add(symbol)
+                    try:
+                        max_count = max(green, red) + 2
+                        klines = get_recent_kline(symbol=symbol, interval=interval, limit=max_count)
+                        if not klines or len(klines) < max_count:
+                            continue
+                        now_price = self.get_price_with_retry(symbol)
+                        if now_price is None:
+                            continue
+                        current_kline_start = float(klines[-1][0]) / 1000
+
+                        # 量子态策略执行
+                        self.execute_quantum_strategy(symbol, klines)
+
+                        # 假突破狙击
+                        if (self.enable_fake_breakout.isChecked() and
+                            self.position_count < self.max_positions and
+                            self.detect_fake_breakout(symbol, klines)):
+
+                            # 计算挂单价（当前最高价 + 偏移百分比）
+                            offset_percent = float(self.fake_order_offset.text() or "0.5")
+                            current_kline = klines[-1]
+                            high_price = float(current_kline[2])
+                            order_price = high_price * (1 + offset_percent / 100)
+
+                            # 开空单（挂限价单）
+                            qty = self.money * self.lev / order_price
+                            order, executed_qty, entry_price = open_short(
+                                symbol, qty, self.lev, logger=self,
+                                green_count=green, avg_increase=0, strategy="假突破狙击"
+                            )
+
+                            if order and executed_qty > 0:
+                                with self.position_lock:
+                                    self.last_action[symbol] = {
+                                        'opened': True,
+                                        'qty': executed_qty,
+                                        'entry_price': entry_price,
+                                        'open_time': time.time(),
+                                        'is_long': False,
+                                        'strategy': "假突破狙击"
+                                    }
+                                    self.position_count += 1
+                                    self.position_signal.update_signal.emit(
+                                        f"当前持仓: {self.position_count}/{self.max_positions} | " 
+                                        f"ROI止盈:{self.take_roi_edit.text() or '10'}% | ROI止损:{self.stop_roi_edit.text() or '3'}% | K线止盈:{self.takeprofit_edit.text() or '1'} | K线止损:{self.stoploss_edit.text() or '1'}"
+                                    )
+                                    self.open_symbols.add(symbol)
+                                    sltp_mode = self.sltp_mode_group.checkedId()
+                                    if sltp_mode in (1, 3) and (self.check_roi_takeprofit.isChecked() or self.check_roi_stoploss.isChecked()):
+                                        threading.Thread(
+                                            target=self.monitor_roi,
+                                            args=(symbol, entry_price, executed_qty, False),
+                                            daemon=True
+                                        ).start()
+                                    if sltp_mode in (2, 3) and (self.check_takeprofit.isChecked() or self.check_stoploss.isChecked()):
+                                        threading.Thread(
+                                            target=self.monitor_takeprofit,
+                                            args=(symbol, entry_price, current_kline_start, executed_qty, False),
+                                            daemon=True
+                                        ).start()
+                                        threading.Thread(
+                                            target=self.monitor_stoploss,
+                                            args=(symbol, entry_price, current_kline_start, executed_qty, False),
+                                            daemon=True
+                                        ).start()
+
+                            continue
+
+                        # 死亡十字闪电战
+                        if (self.enable_death_cross.isChecked() and
+                            self.position_count < self.max_positions and
+                            self.detect_death_cross(symbol, klines)):
+
+                            # 使用独立杠杆
+                            leverage = int(self.death_cross_leverage.text() or "8")
+
+                            # 立即市价开空
+                            qty = self.money * leverage / now_price
+                            order, executed_qty, entry_price = open_short(
+                                symbol, qty, leverage, logger=self,
+                                green_count=0, avg_increase=0, strategy="死亡十字狙击"
+                            )
+
+                            if order and executed_qty > 0:
+                                with self.position_lock:
+                                    self.last_action[symbol] = {
+                                        'opened': True,
+                                        'qty': executed_qty,
+                                        'entry_price': entry_price,
+                                        'open_time': time.time(),
+                                        'is_long': False,
+                                        'strategy': "死亡十字狙击"
+                                    }
+                                    self.position_count += 1
+                                    self.position_signal.update_signal.emit(
+                                        f"当前持仓: {self.position_count}/{self.max_positions} | " 
+                                        f"ROI止盈:{self.take_roi_edit.text() or '10'}% | ROI止损:{self.stop_roi_edit.text() or '3'}% | K线止盈:{self.takeprofit_edit.text() or '1'} | K线止损:{self.stoploss_edit.text() or '1'}"
+                                    )
+                                    self.open_symbols.add(symbol)
+                                    sltp_mode = self.sltp_mode_group.checkedId()
+                                    if sltp_mode in (1, 3) and (self.check_roi_takeprofit.isChecked() or self.check_roi_stoploss.isChecked()):
+                                        threading.Thread(
+                                            target=self.monitor_roi,
+                                            args=(symbol, entry_price, executed_qty, False),
+                                            daemon=True
+                                        ).start()
+                                    if sltp_mode in (2, 3) and (self.check_takeprofit.isChecked() or self.check_stoploss.isChecked()):
+                                        threading.Thread(
+                                            target=self.monitor_takeprofit,
+                                            args=(symbol, entry_price, current_kline_start, executed_qty, False),
+                                            daemon=True
+                                        ).start()
+                                        threading.Thread(
+                                            target=self.monitor_stoploss,
+                                            args=(symbol, entry_price, current_kline_start, executed_qty, False),
+                                            daemon=True
+                                        ).start()
+
+                            continue
+
+                        # 原有策略逻辑
+                        if mode in (1, 3):  # Short or Both
+                            is_green, green_count = is_continuous_green(
+                                klines, green, allow_mixed=True, max_mixed=allow_mixed_short
+                            )
+                            if is_green:
+                                avg_increase = calculate_average_increase(klines, green_count)
+                                # 如果启用了机器学习模型，进行预测
+                                if self.enable_ml_model.isChecked() and self.trading_model.model_loaded:
+                                    prediction, prob = self.trading_model.predict(symbol, interval=interval)
+                                    if prediction is not None:
+                                        self.prediction_label.setText(
+                                            f"最新预测: {'看涨' if prediction == 1 else '看跌'} ({prob})"
+                                        )
+                                        # 做空需要模型预测下跌
+                                        if prediction == 1:  # 模型预测上涨，跳过做空
+                                            self.log_signal.log_signal.emit(
+                                                f"<span style='color:#FFB560'>⚠️ {symbol} 模型预测上涨，跳过做空</span>"
+                                            )
+                                            continue
+                                candidate_symbols_short.append({
+                                    'symbol': symbol,
+                                    'avg_change': avg_increase,
+                                    'count': green_count,
+                                    'current_kline_start': current_kline_start,
+                                    'now_price': now_price
+                                })
+                                candidate_count += 1
+                        if mode in (2, 3):  # Long or Both
+                            is_red, red_count = is_continuous_red(
+                                klines, red, allow_mixed=True, max_mixed=allow_mixed_long
+                            )
+                            if is_red:
+                                avg_decrease = calculate_average_increase(
+                                    klines, red_count, is_green=False
+                                )
+                                # 如果启用了机器学习模型，进行预测
+                                if self.enable_ml_model.isChecked() and self.trading_model.model_loaded:
+                                    prediction, prob = self.trading_model.predict(symbol, interval=interval)
+                                    if prediction is not None:
+                                        self.prediction_label.setText(
+                                            f"最新预测: {'看涨' if prediction == 1 else '看跌'} ({prob})"
+                                        )
+                                        # 做多需要模型预测上涨
+                                        if prediction == 0:  # 模型预测下跌，跳过做多
+                                            self.log_signal.log_signal.emit(
+                                                f"<span style='color:#FFB560'>⚠️ {symbol} 模型预测下跌，跳过做多</span>"
+                                            )
+                                            continue
+                                candidate_symbols_long.append({
+                                    'symbol': symbol,
+                                    'avg_change': avg_decrease,
+                                    'count': red_count,
+                                    'current_kline_start': current_kline_start,
+                                    'now_price': now_price
+                                })
+                                candidate_count += 1
+                    except requests.exceptions.RequestException as e:
+                        self.log_signal.log_signal.emit(
+                            f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} {symbol} 请求超时: {str(e)[:200]}</span>"
+                        )
+                    except Exception as e:
+                        self.log_signal.log_signal.emit(
+                            f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} {symbol} 异常: {str(e)[:200]}</span>"
+                        )
+                    finally:
+                        self.symbol_processing.discard(symbol)
+                self.progress_signal.update_signal.emit(symbol_index, total_symbols, candidate_count, "")
+                # 推送候选币种通知（短仓）
+                if candidate_symbols_short and mode in (1, 3):
+                    candidate_symbols_short.sort(key=lambda x: x['avg_change'], reverse=True)
+                    current_report_short = {candidate['symbol']: round(candidate['avg_change'], 2) for candidate in candidate_symbols_short}
+                    if current_report_short != self.last_candidate_report_short:
+                        self.last_candidate_report_short = current_report_short
+                        log_text = f"<span style='color:#29FFE7'>📈 {datetime.now().strftime('%H:%M:%S')} 检测到 {len(candidate_symbols_short)} 个做空候选币种:</span>"
+                        tg_text = f"📈 检测到 {len(candidate_symbols_short)} 个做空候选币种:\n"
+                        for candidate in candidate_symbols_short[:5]:
+                            log_text += (
+                                f"<br>✔ <a href='https://www.binance.com/en/futures/{candidate['symbol']}' style='color:#29FFE7'>{candidate['symbol']}</a> " 
+                                f"连续{candidate['count']}根阳线 | 平均涨幅: {candidate['avg_change']:.2f}%"
+                            )
+                            tg_text += (
+                                f"✔️ <a href='https://www.binance.com/en/futures/{candidate['symbol']}'>{candidate['symbol']}</a> " 
+                                f"连续 {candidate['count']} 根阳线 | 平均涨幅: {candidate['avg_change']:.2f}%"
+                            )
+                        self.log_signal.log_signal.emit(log_text)
+                        send_telegram_message(tg_text)
+                # 推送候选币种通知（多仓）
+                if candidate_symbols_long and mode in (2, 3):
+                    candidate_symbols_long.sort(key=lambda x: x['avg_change'], reverse=True)
+                    current_report_long = {candidate['symbol']: round(candidate['avg_change'], 2) for candidate in candidate_symbols_long}
+                    if current_report_long != self.last_candidate_report_long:
+                        self.last_candidate_report_long = current_report_long
+                        log_text = f"<span style='color:#29FFE7'>📉 {datetime.now().strftime('%H:%M:%S')} 检测到 {len(candidate_symbols_long)} 个做多候选币种:</span>"
+                        tg_text = f"📉 检测到 {len(candidate_symbols_long)} 个做多候选币种:\n"
+                        for candidate in candidate_symbols_long[:5]:
+                            log_text += (
+                                f"<br>✔ <a href='https://www.binance.com/en/futures/{candidate['symbol']}' style='color:#29FFE7'>{candidate['symbol']}</a> " 
+                                f"连续{candidate['count']}根阴线 | 平均跌幅: {candidate['avg_change']:.2f}%"
+                            )
+                            tg_text += (
+                                f"✔️ <a href='https://www.binance.com/en/futures/{candidate['symbol']}'>{candidate['symbol']}</a> " 
+                                f"连续 {candidate['count']} 根阴线 | 平均跌幅: {candidate['avg_change']:.2f}%"
+                            )
+                        self.log_signal.log_signal.emit(log_text)
+                        send_telegram_message(tg_text)
+                # 开仓逻辑（短仓）
+                if candidate_symbols_short and self.position_count < self.max_positions and mode in (1, 3):
+                    candidate = candidate_symbols_short[0]
+                    symbol = candidate['symbol']
+                    current_kline_start = candidate['current_kline_start']
+                    now_price = candidate['now_price']
+                    avg_change = candidate['avg_change']
+                    count = candidate['count']
+                    self.symbol_processing.add(symbol)
+                    try:
+                        confirmed = True
+                        if turn_yin:
+                            klines = get_recent_kline(symbol=symbol, interval=interval, limit=1)
+                            if not klines or not kline_is_yin(klines[-1]):
+                                self.symbol_processing.discard(symbol)
+                                continue
+                            start_time = time.time()
+                            while time.time() - start_time < turn_yin_sec and self.monitoring:
+                                new_klines = get_recent_kline(symbol=symbol, interval=interval, limit=1)
+                                if not new_klines:
+                                    time.sleep(0.2)
+                                    continue
+                                new_kline_start = float(new_klines[0][0]) / 1000
+                                if new_kline_start != current_kline_start or not kline_is_yin(new_klines[0]):
+                                    confirmed = False
+                                    break
+                                time.sleep(0.2)
+                            if not confirmed:
+                                self.log_signal.log_signal.emit(
+                                    f"<span style='color:#FF69B4'>⚠️ {datetime.now().strftime('%H:%M:%S')} {symbol} 阴线确认失败</span>"
+                                )
+                                self.symbol_processing.discard(symbol)
+                                continue
+                        self.log_signal.log_signal.emit(
+                            f"<span style='color:#FFFFFF'>✔ {datetime.now().strftime('%H:%M:%S')} " 
+                            f"<a href='https://www.binance.com/en/futures/{symbol}' style='color:#FFFFFF'>{symbol}</a> " 
+                            f"达到连续{count}根阳线，立即开空!</span>"
+                        )
+                        qty = self.money * self.lev / now_price
+                        order, executed_qty, entry_price = open_short(
+                            symbol, qty, self.lev, logger=self, green_count=count, avg_increase=avg_change, strategy="连阳做空"
+                        )
+                        if order and executed_qty > 0:
+                            with self.position_lock:
+                                self.last_action[symbol] = {
+                                    'opened': True,
+                                    'qty': executed_qty,
+                                    'entry_price': entry_price,
+                                    'open_time': time.time(),
+                                    'is_long': False,
+                                    'strategy': "连阳做空"
+                                }
+                                self.position_count += 1
+                                stop_roi = self.stop_roi_edit.text() or "3"
+                                take_roi = self.take_roi_edit.text() or "10"
+                                stop_kline = self.stoploss_edit.text() or "1"
+                                take_kline = self.takeprofit_edit.text() or "1"
+                                self.position_signal.update_signal.emit(
+                                    f"当前持仓: {self.position_count}/{self.max_positions} | " 
+                                    f"ROI止盈:{take_roi}% | ROI止损:{stop_roi}% | K线止盈:{take_kline} | K线止损:{stop_kline}"
+                                )
+                                self.open_symbols.add(symbol)
+                                sltp_mode = self.sltp_mode_group.checkedId()
+                                if sltp_mode in (1, 3) and (self.check_roi_takeprofit.isChecked() or self.check_roi_stoploss.isChecked()):
+                                    threading.Thread(
+                                        target=self.monitor_roi,
+                                        args=(symbol, entry_price, executed_qty, False),
+                                        daemon=True
+                                    ).start()
+                                if sltp_mode in (2, 3) and (self.check_takeprofit.isChecked() or self.check_stoploss.isChecked()):
+                                    threading.Thread(
+                                        target=self.monitor_takeprofit,
+                                        args=(symbol, entry_price, current_kline_start, executed_qty, False),
+                                        daemon=True
+                                    ).start()
+                                    threading.Thread(
+                                        target=self.monitor_stoploss,
+                                        args=(symbol, entry_price, current_kline_start, executed_qty, False),
+                                        daemon=True
+                                    ).start()
+                    except Exception as e:
+                        self.log_signal.log_signal.emit(
+                            f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} {symbol} 开仓失败: {str(e)[:200]}</span>"
+                        )
+                    finally:
+                        self.symbol_processing.discard(symbol)
+                # 开仓逻辑（多仓）
+                if candidate_symbols_long and self.position_count < self.max_positions and mode in (2, 3):
+                    candidate = candidate_symbols_long[0]
+                    symbol = candidate['symbol']
+                    current_kline_start = candidate['current_kline_start']
+                    now_price = candidate['now_price']
+                    avg_change = candidate['avg_change']
+                    count = candidate['count']
+                    self.symbol_processing.add(symbol)
+                    try:
+                        confirmed = True
+                        if turn_yang:
+                            klines = get_recent_kline(symbol=symbol, interval=interval, limit=1)
+                            if not klines or not kline_is_yang(klines[-1]):
+                                self.symbol_processing.discard(symbol)
+                                continue
+                            start_time = time.time()
+                            while time.time() - start_time < turn_yang_sec and self.monitoring:
+                                new_klines = get_recent_kline(symbol=symbol, interval=interval, limit=1)
+                                if not new_klines:
+                                    time.sleep(0.2)
+                                    continue
+                                new_kline_start = float(new_klines[0][0]) / 1000
+                                if new_kline_start != current_kline_start or not kline_is_yang(new_klines[0]):
+                                    confirmed = False
+                                    break
+                                time.sleep(0.2)
+                            if not confirmed:
+                                self.log_signal.log_signal.emit(
+                                    f"<span style='color:#FF69B4'>⚠️ {datetime.now().strftime('%H:%M:%S')} {symbol} 阳线确认失败</span>"
+                                )
+                                self.symbol_processing.discard(symbol)
+                                continue
+                        self.log_signal.log_signal.emit(
+                            f"<span style='color:#FFFFFF'>✔ {datetime.now().strftime('%H:%M:%S')} " 
+                            f"<a href='https://www.binance.com/en/futures/{symbol}' style='color:#FFFFFF'>{symbol}</a> " 
+                            f"达到连续{count}根阴线，立即开多!</span>"
+                        )
+                        qty = self.money * self.lev / now_price
+                        order, executed_qty, entry_price = open_long(
+                            symbol, qty, self.lev, logger=self, red_count=count, avg_decline=avg_change, strategy="连阴做多"
+                        )
+                        if order and executed_qty > 0:
+                            with self.position_lock:
+                                self.last_action[symbol] = {
+                                    'opened': True,
+                                    'qty': executed_qty,
+                                    'entry_price': entry_price,
+                                    'open_time': time.time(),
+                                    'is_long': True,
+                                    'strategy': "连阴做多"
+                                }
+                                self.position_count += 1
+                                stop_roi = self.stop_roi_edit.text() or "3"
+                                take_roi = self.take_roi_edit.text() or "10"
+                                stop_kline = self.stoploss_edit.text() or "1"
+                                take_kline = self.takeprofit_edit.text() or "1"
+                                self.position_signal.update_signal.emit(
+                                    f"当前持仓: {self.position_count}/{self.max_positions} | " 
+                                    f"ROI止盈:{take_roi}% | ROI止损:{stop_roi}% | K线止盈:{take_kline} | K线止损:{stop_kline}"
+                                )
+                                self.open_symbols.add(symbol)
+                                sltp_mode = self.sltp_mode_group.checkedId()
+                                if sltp_mode in (1, 3) and (self.check_roi_takeprofit.isChecked() or self.check_roi_stoploss.isChecked()):
+                                    threading.Thread(
+                                        target=self.monitor_roi,
+                                        args=(symbol, entry_price, executed_qty, True),
+                                        daemon=True
+                                    ).start()
+                                if sltp_mode in (2, 3) and (self.check_takeprofit.isChecked() or self.check_stoploss.isChecked()):
+                                    threading.Thread(
+                                        target=self.monitor_takeprofit,
+                                        args=(symbol, entry_price, current_kline_start, executed_qty, True),
+                                        daemon=True
+                                    ).start()
+                                    threading.Thread(
+                                        target=self.monitor_stoploss,
+                                        args=(symbol, entry_price, current_kline_start, executed_qty, True),
+                                        daemon=True
+                                    ).start()
+                    except Exception as e:
+                        self.log_signal.log_signal.emit(
+                            f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} {symbol} 开仓失败: {str(e)[:200]}</span>"
+                        )
+                    finally:
+                        self.symbol_processing.discard(symbol)
+                time.sleep(0.2)  # 控制循环速度
+            except Exception as e:
+                self.log_signal.log_signal.emit(
+                    f"<span style='color:#FF69B4'>❌ {datetime.now().strftime('%H:%M:%S')} 监控循环异常: {str(e)[:200]}</span>"
+                )
+                time.sleep(1)
+
+    def open_symbol_url(self, url):
+        QDesktopServices.openUrl(url)
+
+
+if __name__ == '__main__':
+    app = QApplication(sys.argv)
+    window = TradeBotUI()
+    window.show()
+    sys.exit(app.exec_())
